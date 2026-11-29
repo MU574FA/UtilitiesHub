@@ -8,6 +8,7 @@ from __future__ import annotations
 import itertools
 import re
 import tkinter as tk
+import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -15,8 +16,19 @@ from tkinter import filedialog, ttk
 from typing import Callable
 
 from ..core import ocr
-from ..core.fields import ExtractContext, FieldEngine, FieldSpec, default_cv_fields, join_values, map_lookup, parse_specs
+from ..core.badges import find_candidate_cvs
+from ..core.fields import (
+    ExtractContext,
+    FieldEngine,
+    FieldSpec,
+    default_cv_fields,
+    join_values,
+    map_lookup,
+    parse_specs,
+    strip_leading_zero_phone,
+)
 from ..core.fileops import transfer
+from ..core.fuzzy import name_score, prep_name
 from ..core.history import HistoryLog
 from ..core.pdfops import rotate_image_file, rotate_pdf_pages
 from ..core.readers import ReadOptions, read_document, supported_extensions
@@ -29,7 +41,8 @@ from ..core.textutil import parse_ext_list
 from ..core.watcher import FolderWatcher
 from ..ui.autocomplete import attach as autocomplete
 from ..ui.viewer import PageViewer
-from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, copy_to_clipboard, error, info, style_text
+from ..ui.visa_dialogs import show_candidate_info_popup
+from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, copy_to_clipboard, error, info, modal, style_text
 from .base import Command, Tool
 
 DEFAULT_EXTS = "pdf, docx, doc, txt, jpg, jpeg, png"
@@ -61,28 +74,62 @@ def expand_paths(paths, extensions) -> list[Path]:
     return out
 
 
+def whatsapp_search_url(phone: str, default_cc: str = "") -> str:
+    """Build a wa.me link for looking up/messaging `phone` on WhatsApp."""
+    s = re.sub(r"[^\d+]", "", phone or "")
+    if not s:
+        return ""
+    digits = re.sub(r"\D", "", s)
+    if s.startswith("+"):
+        pass
+    elif digits.startswith("00"):
+        digits = digits[2:]
+    else:
+        digits = digits.lstrip("0")
+        cc = re.sub(r"\D", "", default_cc or "")
+        if cc and digits and not digits.startswith(cc) and len(digits) <= 10:
+            digits = cc + digits
+    return f"https://wa.me/{digits}" if 7 <= len(digits) <= 15 else ""
+
+
 # --------------------------------------------------------------------------- reusable form
 class FieldForm(ttk.Frame):
     """One editable row per field. `candidates` fill the drop-down; `assign(key, text)` sets a value."""
 
     def __init__(self, parent: tk.Misc, app, specs: list[FieldSpec], values: dict[str, list[str]],
                  on_change: Callable[[], None] | None = None, hide_unsearched: bool = False,
-                 ac_prefix: str = "field") -> None:
+                 ac_prefix: str = "field",
+                 row_actions: dict[str, tuple[str, Callable[[], None], str]] | None = None,
+                 row_notes: set[str] | tuple[str, ...] | None = None) -> None:
         super().__init__(parent)
         self.app, self.specs, self.on_change = app, [s for s in specs if s.enabled], on_change
         self.vars: dict[str, tk.StringVar] = {}
         self.boxes: dict[str, ttk.Combobox] = {}
         self.labels: dict[str, ttk.Label] = {}
+        self.action_buttons: dict[str, ttk.Button] = {}
+        self.row_note_labels: dict[str, ttk.Label] = {}
+        self.row_note_frames: dict[str, ttk.Frame] = {}
         self._auto: dict[str, str] = {}              # mapped field key -> last value filled automatically
         self._busy = False
         self.columnconfigure(1, weight=1)
-        for r, s in enumerate(self.specs):
+        grid_r = 0
+        for s in self.specs:
             mark = " *" if s.level == "required" else ""
             lbl = ttk.Label(self, text=s.label + mark)
-            lbl.grid(row=r, column=0, sticky="w", padx=(0, 8), pady=3)
-            var = tk.StringVar(value=join_values(values.get(s.key, []), s))
-            box = ttk.Combobox(self, textvariable=var, values=values.get(s.key, []))
-            box.grid(row=r, column=1, sticky="ew", pady=3)
+            lbl.grid(row=grid_r, column=0, sticky="w", padx=(0, 8), pady=3)
+            raw_vals = list(values.get(s.key, []))
+            if self._is_phone_spec(s):
+                raw_vals = [p for p in (strip_leading_zero_phone(str(v)) for v in raw_vals) if p]
+            var = tk.StringVar(value=join_values(raw_vals, s))
+            box = ttk.Combobox(self, textvariable=var, values=raw_vals)
+            action = (row_actions.get(s.key) or row_actions.get(s.kind)) if row_actions else None
+            box.grid(row=grid_r, column=1, columnspan=(1 if action or not row_actions else 2), sticky="ew", pady=3)
+            if action:
+                icon, cmd, tip = action
+                btn = ttk.Button(self, text=icon, width=3, style="Tiny.TButton", command=cmd)
+                btn.grid(row=grid_r, column=2, sticky="e", padx=(4, 0), pady=3)
+                Tooltip(btn, tip)
+                self.action_buttons[s.key] = btn
             autocomplete(box, f"{ac_prefix}.{s.key}")
             var.trace_add("write", lambda *_: self._changed())
             self.vars[s.key], self.boxes[s.key], self.labels[s.key] = var, box, lbl
@@ -90,7 +137,37 @@ class FieldForm(ttk.Frame):
                 self._auto[s.key] = var.get()
             if s.note:
                 Tooltip(lbl, s.note)
+            grid_r += 1
+            if row_notes and (s.key in row_notes or s.kind in row_notes):
+                note_row = ttk.Frame(self)
+                note_row.grid(row=grid_r, column=1, columnspan=(2 if row_actions else 1), sticky="ew", pady=(0, 3))
+                note_lbl = ttk.Label(note_row, wraplength=310, justify="left")
+                note_lbl.pack(side="left", fill="x", expand=True)
+                note_row.grid_remove()
+                self.row_note_frames[s.key] = note_row
+                self.row_note_labels[s.key] = note_lbl
+                grid_r += 1
         self._paint()
+
+    @staticmethod
+    def _is_phone_spec(spec: FieldSpec) -> bool:
+        return spec.kind == "phone" or spec.key == "phone"
+
+    def _clean_phones(self) -> None:
+        """Strip leading '0's from phone fields as values are entered or selected."""
+        self._busy = True
+        try:
+            for s in self.specs:
+                if not self._is_phone_spec(s) or s.key not in self.vars:
+                    continue
+                raw = self.vars[s.key].get()
+                cleaned = re.sub(r"^(\s*)0+", r"\1", raw)
+                if s.multiple and s.join.strip() == ",":
+                    cleaned = re.sub(r"(,\s*)0+", r"\1", cleaned)
+                if cleaned != raw:
+                    self.vars[s.key].set(cleaned)
+        finally:
+            self._busy = False
 
     def _remap(self) -> None:
         """Mapped fields (e.g. Interviewer from Job title) follow the source while the user has not typed their own."""
@@ -115,6 +192,9 @@ class FieldForm(ttk.Frame):
             self._busy = False
 
     def _changed(self) -> None:
+        if self._busy:
+            return
+        self._clean_phones()
         self._remap()
         self._paint()
         if self.on_change:
@@ -136,7 +216,10 @@ class FieldForm(ttk.Frame):
             v = self.vars[s.key].get().strip()
             sep = s.join.strip()
             multi = s.multiple and s.kind in ("keywords", "regex", "label", "builtin") and sep and sep in v
-            out[s.key] = ([x.strip() for x in v.split(sep) if x.strip()] if multi else [v]) if v else []
+            vals = ([x.strip() for x in v.split(sep) if x.strip()] if multi else [v]) if v else []
+            if self._is_phone_spec(s):
+                vals = [p for p in (strip_leading_zero_phone(x) for x in vals) if p]
+            out[s.key] = vals
         return out
 
     def assign(self, key: str, text: str, append: bool = False) -> None:
@@ -145,6 +228,10 @@ class FieldForm(ttk.Frame):
             return
         text = " ".join(text.split())
         spec = next(s for s in self.specs if s.key == key)
+        if self._is_phone_spec(spec):
+            text = strip_leading_zero_phone(text)
+            if not text:
+                return
         var.set((var.get() + spec.join + text) if append and var.get().strip() else text)
 
     def labels_by_key(self) -> dict[str, str]:
@@ -236,12 +323,19 @@ class ReviewDialog(tk.Toplevel):
         self.sub_lbl.pack(anchor="w", pady=(0, 8))
         self.form_host = ttk.Frame(self.left)
         self.form_host.pack(fill="x")
-        self.reg_lbl = ttk.Label(self.left, wraplength=420, justify="left")
-        self.reg_lbl.pack(anchor="w", pady=(8, 0), fill="x")
+        self._warn_box = ttk.Frame(self.left)
+        self._warn_box.pack(fill="x", pady=(8, 0))
+        self._reg_row = ttk.Frame(self._warn_box)
+        self.reg_lbl = ttk.Label(self._reg_row, wraplength=310, justify="left")
+        self.reg_lbl.pack(side="left", fill="x", expand=True)
+        self.open_old_cv_btn = ttk.Button(self._reg_row, text="📄 Open old CV", style="Tiny.TButton",
+                                          command=self.open_stored_cv)
+        Tooltip(self.open_old_cv_btn, "Open the previously stored CV file for this candidate")
+        self._reg_matches: list[str] = []
+        self.warn_lbl = ttk.Label(self._warn_box, wraplength=420, justify="left")
+        self.warn_lbl.pack(anchor="w", pady=(4, 0))
         self.name_lbl = ttk.Label(self.left, style="Muted.TLabel", wraplength=420)
         self.name_lbl.pack(anchor="w", pady=(4, 0))
-        self.warn_lbl = ttk.Label(self.left, wraplength=420, justify="left")
-        self.warn_lbl.pack(anchor="w", pady=(4, 0))
         bar = ttk.Frame(self.left)
         bar.pack(side="bottom", fill="x", pady=(10, 0))
         row1 = ttk.Frame(bar)
@@ -292,7 +386,12 @@ class ReviewDialog(tk.Toplevel):
         self.item = item
         for w in self.form_host.winfo_children():
             w.destroy()
-        self.form = FieldForm(self.form_host, self.app, self.tool.specs(), item.candidates, self._refresh)
+        row_actions = {
+            "name": ("👤", self.show_candidate_info, "Candidate info"),
+            "phone": ("💬", self.search_whatsapp, "Search on WhatsApp"),
+        }
+        self.form = FieldForm(self.form_host, self.app, self.tool.specs(), item.candidates,
+                              self._refresh, row_actions=row_actions)
         self.form.pack(fill="x")
         self.title_lbl.configure(text=item.path.name)
         pend = sum(1 for i in self.tool.items.values() if i.status == "review")
@@ -310,6 +409,39 @@ class ReviewDialog(tk.Toplevel):
         for rec in self.tool.get("links") or []:
             self.copy_menu.add_command(label=f"Link: {rec['name']}", command=lambda r=rec: self.copy(r, link=True))
         self._refresh()
+
+    def _first_field_value(self, key: str, kind: str) -> str:
+        if not self.form:
+            return ""
+        fields = self.form.fields()
+        vals = fields.get(key)
+        if vals:
+            return vals[0]
+        for s in self.form.specs:
+            if s.kind == kind and fields.get(s.key):
+                return fields[s.key][0]
+        return ""
+
+    def show_candidate_info(self) -> None:
+        """Open the Candidate Info lookup popup for the current full name."""
+        name = self._first_field_value("name", "name")
+        path, tab, name_col, header_row = self.tool.candidate_sheet_config()
+        show_candidate_info_popup(
+            self, self.app, name, path, tab, name_col, header_row,
+            settings_tool_id=self.tool.id,
+        )
+
+    def search_whatsapp(self) -> None:
+        """Open the current phone number in WhatsApp."""
+        phone = self._first_field_value("phone", "phone")
+        if not phone:
+            info(self, "Enter a phone number first.")
+            return
+        url = whatsapp_search_url(phone, str(self.app.settings.get("match.default_country_code", "") or ""))
+        if not url:
+            info(self, "Enter a valid phone number first.")
+            return
+        webbrowser.open(url)
 
     def copy(self, rec: dict, link: bool = False) -> None:
         fields = self.form.fields()
@@ -332,16 +464,90 @@ class ReviewDialog(tk.Toplevel):
         chk = self.tool.registry().check(name) if name else None
         if chk and chk.status in ("exact", "similar"):
             chk.best
+            self._reg_matches = [m.name for m in chk.matches[:3]]
             self.reg_lbl.configure(foreground=p["err"] if chk.status == "exact" else p["warn"],
                                    text=("⚠ Already in the list: " if chk.status == "exact" else "⚠ Looks similar to: ")
                                    + ", ".join(f"{m.name} ({m.score:.0%})" for m in chk.matches[:3]))
+            self._reg_row.pack(fill="x", before=self.warn_lbl)
+            self.open_old_cv_btn.pack(side="right", padx=(6, 0))
         elif chk and chk.status == "new":
+            self._reg_matches = []
             self.reg_lbl.configure(foreground=p["ok"], text="✓ New name (not in the list)")
+            self.open_old_cv_btn.pack_forget()
+            self._reg_row.pack(fill="x", before=self.warn_lbl)
         else:
+            self._reg_matches = []
             self.reg_lbl.configure(text="")
-        self.name_lbl.configure(text=f"Will be saved as: {self.tool.stem_for(self.item, fields)}{self.item.path.suffix.lower()}")
+            self.open_old_cv_btn.pack_forget()
+            self._reg_row.pack_forget()
+        new_name = f"{self.tool.stem_for(self.item, fields)}{self.item.path.suffix.lower()}"
+        self.name_lbl.configure(text=f"{self.item.path.name} -> {new_name}")
         miss = [s.label for s in self.tool.specs() if s.level == "required" and s.searched and not fields.get(s.key)]
         self.warn_lbl.configure(foreground=p["err"], text=("Missing required: " + ", ".join(miss)) if miss else "")
+
+    def open_stored_cv(self) -> None:
+        """Find and open the previously stored CV file matching this candidate name."""
+        cur_name = self._first_field_value("name", "name")
+        queries = list(dict.fromkeys([*self._reg_matches, *([cur_name] if cur_name else [])]))
+        query_lbl = cur_name or (self._reg_matches[0] if self._reg_matches else "")
+        if not queries:
+            return
+        hits = self.tool.find_stored_cvs(queries, exclude=self.item.path if self.item else None)
+        if not hits:
+            folders = self.tool.stored_cv_folders()
+            if folders:
+                if confirm(self, f"No stored CV file was found for “{query_lbl}” in:\n{folders[0]}\n\n"
+                                 "Open the stored CVs folder to browse manually?"):
+                    open_path(folders[0])
+            else:
+                info(self, f"No stored CV file was found for “{query_lbl}”. Set a destination folder in Settings > CV Sorter.")
+            return
+        if len(hits) == 1 or (hits[0][0] >= 0.90 and hits[0][0] - hits[1][0] >= 0.15):
+            cv_path = hits[0][1]
+            open_path(cv_path)
+            self.app.notify(f"Opened stored CV: {cv_path.name}", "ok")
+            return
+
+        top, body = modal(self, f"Open stored CV — {query_lbl}", 540, 0)
+        top.transient(self)
+        top.bind("<Escape>", lambda _e: top.destroy())
+        ttk.Label(body, text=f"{len(hits)} matching stored CV file(s) found — choose one to open:",
+                  style="H3.TLabel").pack(anchor="w", pady=(0, 6))
+        cv_tree = ttk.Treeview(body, columns=("pct", "file", "folder"), show="headings",
+                               height=min(8, len(hits)), selectmode="browse")
+        for col, head, w in (("pct", "Match %", 70), ("file", "File", 220), ("folder", "Folder", 210)):
+            cv_tree.heading(col, text=head)
+            cv_tree.column(col, width=w, stretch=(col != "pct"))
+        path_map: dict[str, Path] = {}
+        for idx, (score, path) in enumerate(hits):
+            iid = str(idx)
+            path_map[iid] = path
+            cv_tree.insert("", "end", iid=iid, values=(f"{int(round(score * 100))}%", path.name, str(path.parent)))
+        cv_tree.pack(fill="both", expand=True, pady=(0, 8))
+        cv_tree.selection_set("0")
+
+        def _chosen() -> Path | None:
+            sel = cv_tree.selection()
+            return path_map.get(sel[0]) if sel else None
+
+        def _open_sel(_e=None) -> None:
+            p = _chosen()
+            if p is not None:
+                open_path(p)
+                top.destroy()
+
+        def _reveal_sel() -> None:
+            p = _chosen()
+            if p is not None:
+                reveal(p)
+
+        cv_tree.bind("<Double-1>", _open_sel)
+        top.bind("<Return>", _open_sel)
+        bbar = ttk.Frame(body)
+        bbar.pack(fill="x")
+        ttk.Button(bbar, text="📄 Open Selected", style="Accent.TButton", command=_open_sel).pack(side="left")
+        ttk.Button(bbar, text="📂 Show in Folder", command=_reveal_sel).pack(side="left", padx=6)
+        ttk.Button(bbar, text="Close", command=top.destroy).pack(side="right")
 
     def save(self, nxt: bool) -> None:
         if not self.item:
@@ -411,6 +617,14 @@ class CvSorter(Tool):
                 help="Name of one of the clipboard formats below (empty = off)"),
             Opt(p + "preview_position", "right", "Preview position", "choice", section="Review window",
                 choices=[("right", "Beside the form"), ("bottom", "Below the form"), ("none", "No preview")]),
+            Opt(p + "info_sheet", "", "Candidates sheet (.xlsx / .csv)", "file", section="Candidate info",
+                filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
+                help="The 👤 button in the review window looks the candidate up in this sheet (empty = uses DocPacker's or Visa Tracker's sheet)."),
+            Opt(p + "info_tab", "", "Tab name (empty = first tab)", "str", section="Candidate info"),
+            Opt(p + "info_name_column", "", "Name column heading (empty = find it automatically)", "str",
+                section="Candidate info"),
+            Opt(p + "info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
+                section="Candidate info"),
             Opt(p + "fields", default_cv_fields(), "Fields to extract", "record", editor="fields", section="Fields",
                 help="Toggle, reorder, set how necessary each field is, add your own keyword / regex fields."),
             Opt(p + "clipboard", [{"name": "Spreadsheet row", "template": r"{name}\t{email}\t{phone}\t{job_title}\t{company}"}],
@@ -440,6 +654,28 @@ class CvSorter(Tool):
     # ------------------------------------------------------------------ helpers
     def specs(self) -> list[FieldSpec]:
         return parse_specs(self.get("fields") or [])
+
+    def candidate_sheet_config(self) -> tuple[str, str, str, int]:
+        """Return (path, tab, name_column, header_row), falling back to other tools' sheets when empty."""
+        for prefix, col_key in (
+            ("cv_sorter", "info_name_column"),
+            ("docpacker", "info_name_column"),
+            ("visa", "info_name_column"),
+            ("badge_extractor", "info_search_column"),
+        ):
+            path = str(self.settings.get(f"{prefix}.info_sheet", "") or "").strip()
+            if path:
+                try:
+                    header_row = int(self.settings.get(f"{prefix}.info_header_row", 1) or 1)
+                except (TypeError, ValueError):
+                    header_row = 1
+                return (
+                    path,
+                    str(self.settings.get(f"{prefix}.info_tab", "") or "").strip(),
+                    str(self.settings.get(f"{prefix}.{col_key}", "") or "").strip(),
+                    header_row,
+                )
+        return ("", "", "", 1)
 
     def extensions(self) -> list[str]:
         exts = parse_ext_list(self.get("extensions")) or parse_ext_list(DEFAULT_EXTS)
@@ -507,6 +743,86 @@ class CvSorter(Tool):
 
     def stem_for(self, item: Item, fields: dict[str, list[str]]) -> str:
         return render_filename(self.get("name_template") or "{name}", fields, item.path, fallback=item.path.stem)
+
+    def stored_cv_folders(self) -> list[Path]:
+        """Existing folders where sorted/stored CVs live."""
+        candidates: list[Path] = []
+        raw_dest = str(self.get("dest_folder") or "").strip()
+        if raw_dest:
+            fixed = re.split(r"\{", raw_dest, 1)[0]
+            if "{" in raw_dest:
+                fixed = re.sub(r"[^/\\]*$", "", fixed)
+            if fixed.strip():
+                candidates.append(Path(fixed.strip()))
+        else:
+            watch = str(self.get("watch_folder") or "").strip()
+            if watch:
+                candidates.append(Path(watch) / "Sorted")
+        badge_cv = str(self.settings.get("badge_extractor.cv_folder", "") or "").strip()
+        if badge_cv:
+            candidates.append(Path(badge_cv))
+        out: list[Path] = []
+        seen: set[Path] = set()
+        for folder in candidates:
+            try:
+                resolved = folder.resolve()
+            except OSError:
+                continue
+            if folder.is_dir() and resolved not in seen:
+                seen.add(resolved)
+                out.append(folder)
+        return out
+
+    def find_stored_cvs(self, names: list[str], exclude: Path | None = None,
+                        threshold: float = 0.65, limit: int = 10) -> list[tuple[float, Path]]:
+        """Find previously stored CV files matching `names` via journal history and stored CV folders."""
+        queries = list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
+        if not queries:
+            return []
+        try:
+            excl_resolved = exclude.resolve() if exclude is not None else None
+        except OSError:
+            excl_resolved = None
+
+        best_by_path: dict[Path, tuple[float, Path]] = {}
+
+        def _record(score: float, path: Path) -> None:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                return
+            if (excl_resolved is not None and resolved == excl_resolved) or not path.is_file():
+                return
+            prev = best_by_path.get(resolved)
+            if prev is None or score > prev[0]:
+                best_by_path[resolved] = (score, path)
+
+        prepared_queries = [prep_name(q) for q in queries]
+        for entry in reversed(self.app.journal.entries(self.id)):
+            if entry.undone or entry.action not in ("move", "copy", "rename"):
+                continue
+            dest = Path(entry.dest)
+            if not dest.is_file():
+                continue
+            best = 0.0
+            for cand in (entry.note, dest.stem):
+                if not cand:
+                    continue
+                cp = prep_name(cand)
+                if not cp.s:
+                    continue
+                for qp in prepared_queries:
+                    best = max(best, name_score(qp, cp))
+            if best >= threshold:
+                _record(best, dest)
+
+        for folder in self.stored_cv_folders():
+            for q in queries:
+                for score, path in find_candidate_cvs(folder, matched_name=q, threshold=threshold, limit=limit):
+                    _record(score, path)
+
+        hits = sorted(best_by_path.values(), key=lambda it: (-it[0], it[1].name.casefold()))
+        return hits[:max(1, limit)]
 
     # ------------------------------------------------------------------ pipeline
     def submit(self, path: Path | str, force: bool = False) -> None:

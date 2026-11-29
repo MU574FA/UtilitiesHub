@@ -356,10 +356,17 @@ class Paned(Widget):
     def __init__(self, master=None, **kw):
         super().__init__(master, **kw)
         self._panes = []
+        self._sashes = {}
 
     def add(self, w, **kw):
         if w not in self._panes:
             self._panes.append(w)
+
+    def insert(self, pos, w, **kw):
+        if w in self._panes:
+            self._panes.remove(w)
+        idx = len(self._panes) if pos == "end" else int(pos)
+        self._panes.insert(idx, w)
 
     def forget(self, w):
         if w in self._panes:
@@ -367,6 +374,12 @@ class Paned(Widget):
 
     def panes(self):
         return tuple(str(w) for w in self._panes)
+
+    def sashpos(self, index, newpos=None):
+        if newpos is None:
+            return self._sashes.get(index, 0)
+        self._sashes[index] = int(newpos)
+        return self._sashes[index]
 
 
 class Tk(Widget):

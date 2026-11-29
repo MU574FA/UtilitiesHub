@@ -160,14 +160,23 @@ def split_title_company(line: str) -> tuple[str, str]:
     return parts[0], (parts[1] if len(parts) > 1 else "")
 
 
+def strip_leading_zero_phone(value: str) -> str:
+    """Remove leading '0's from a phone number string (e.g. '01234' -> '1234')."""
+    s = value.strip()
+    return s.lstrip("0") if s.startswith("0") else s
+
+
 def normalize_phone(raw: str, mode: str, country_code: str = "") -> str:
     if not mode:
-        return " ".join(raw.split())
+        cleaned = " ".join(raw.split())
+        return cleaned.lstrip("0") if cleaned.startswith("0") else cleaned
     digits = re.sub(r"\D", "", raw)
     if digits.startswith("00"):
         digits = digits[2:]
     if country_code and digits.startswith("0"):
         digits = country_code.lstrip("+") + digits[1:]
+    elif digits.startswith("0"):
+        digits = digits.lstrip("0")
     return ("+" + digits) if mode == "intl" and digits and not digits.startswith("+") else digits
 
 
@@ -205,8 +214,10 @@ class EmailExtractor(FieldExtractor):
 @builtin("phone")
 class PhoneExtractor(FieldExtractor):
     def extract(self, doc: Document) -> list[str]:
-        out = [normalize_phone(p, self.spec.normalize, self.spec.country_code or self.ctx.default_country_code)
-               for p in _detect_phone(doc.text)]
+        out = [p for p in (
+            normalize_phone(raw, self.spec.normalize, self.spec.country_code or self.ctx.default_country_code)
+            for raw in _detect_phone(doc.text)
+        ) if p]
         return unique(out)
 
 

@@ -108,3 +108,134 @@ def test_screenshot(app):
     p = CapturePopup(t, cap, lambda c, f: None)
     app.root.update()
     p.win.destroy()
+
+
+def test_phone_leading_zero_and_whatsapp_url():
+    from utilshub.core.fields import normalize_phone, strip_leading_zero_phone
+    from utilshub.tools.cv_sorter import whatsapp_search_url
+
+    assert strip_leading_zero_phone("01234") == "1234"
+    assert strip_leading_zero_phone("001234") == "1234"
+    assert strip_leading_zero_phone("+964 750 123 4567") == "+964 750 123 4567"
+    assert normalize_phone("01234", "") == "1234"
+    assert normalize_phone("0750 123 4567", "") == "750 123 4567"
+    assert normalize_phone("+964 750 123 4567", "") == "+964 750 123 4567"
+    assert normalize_phone("0750 123 4567", "digits", "964") == "9647501234567"
+    assert normalize_phone("01234", "digits") == "1234"
+
+    assert whatsapp_search_url("+964 750 123 4567") == "https://wa.me/9647501234567"
+    assert whatsapp_search_url("0750 123 4567", "964") == "https://wa.me/9647501234567"
+    assert whatsapp_search_url("750 123 4567", "964") == "https://wa.me/9647501234567"
+    assert whatsapp_search_url("0750 123 4567") == "https://wa.me/7501234567"
+    assert whatsapp_search_url("") == ""
+    assert whatsapp_search_url("12") == ""
+
+
+def test_cv_sorter_review_buttons_label_and_phone_zero_strip(app, monkeypatch):
+    import webbrowser
+    import utilshub.tools.cv_sorter as cv_mod
+    from utilshub.tools.cv_sorter import Item
+
+    work = Path(tempfile.mkdtemp())
+    cv_path = work / "raw_scan_01.txt"
+    cv_path.write_text("Jane Roe\nPhone: 01234\n", encoding="utf-8")
+    sorted_dir = work / "Sorted"
+    sorted_dir.mkdir()
+    old_cv = sorted_dir / "Jane Roe.pdf"
+    old_cv.write_bytes(b"%PDF-1.4 old")
+
+    sheet = work / "candidates.csv"
+    sheet.write_text("Name,Phone,Role\nJane Roe,9647501234567,Engineer\n", encoding="utf-8")
+    names_list = work / "names.txt"
+    names_list.write_text("Jane Roe\n", encoding="utf-8")
+    app.settings.set("cv_sorter.watch_folder", str(work))
+    app.settings.set("match.names_list_path", str(names_list))
+    app.settings.set("docpacker.info_sheet", str(sheet))
+    app.settings.set("match.default_country_code", "964")
+
+    app.show_tool("cv_sorter")
+    tool = app.tools["cv_sorter"]
+    item = Item(cv_path, text="Jane Roe\nPhone: 01234", candidates={"name": ["Jane Roe"], "phone": ["07501234567"]})
+    tool._register(item)
+    tool.open_review(item)
+    app.root.update()
+
+    dlg = tool.dialog
+    assert dlg is not None and dlg.winfo_exists()
+    assert set(dlg.form.action_buttons) == {"name", "phone"}
+    assert dlg.form.action_buttons["name"].cget("text") == "👤"
+    assert dlg.form.action_buttons["phone"].cget("text") == "💬"
+
+    # Name check warning/status, "Open old CV", and required warnings sit directly below the last form field
+    slaves = dlg.left.pack_slaves()
+    assert dlg._warn_box.pack_info()["side"] == "top"
+    assert slaves.index(dlg._warn_box) == slaves.index(dlg.form_host) + 1
+    assert dlg._reg_row.master is dlg._warn_box
+    assert dlg.warn_lbl.master is dlg._warn_box
+    assert dlg.open_old_cv_btn.master is dlg._reg_row
+    assert "Already in the list" in dlg.reg_lbl.cget("text")
+    assert dlg._reg_row.winfo_manager() == "pack"
+    assert dlg.open_old_cv_btn.winfo_manager() == "pack"
+
+    # Clicking "Open old CV" opens the stored CV file (excluding the incoming file)
+    opened_files: list[Path] = []
+    monkeypatch.setattr(cv_mod, "open_path", lambda p: opened_files.append(Path(p)))
+    dlg.open_old_cv_btn.invoke()
+    assert opened_files == [old_cv]
+
+    # When multiple stored CVs are close matches, clicking opens the picker modal
+    old_cv_2 = sorted_dir / "Jane Roe Resume.pdf"
+    old_cv_2.write_bytes(b"%PDF-1.4 old2")
+    before_pick = {str(w) for w in dlg.winfo_children()}
+    dlg.open_old_cv_btn.invoke()
+    app.root.update()
+    pickers = [w for w in dlg.winfo_children() if str(w) not in before_pick and isinstance(w, tk.Toplevel)]
+    assert len(pickers) == 1
+    assert "Open stored CV" in pickers[0].title()
+    pickers[0].destroy()
+
+    # Changing to a new name hides the "Open old CV" button; clearing name hides the whole row
+    dlg.form.vars["name"].set("Completely New Person")
+    app.root.update()
+    assert "New name" in dlg.reg_lbl.cget("text")
+    assert dlg._reg_row.winfo_manager() == "pack"
+    assert dlg.open_old_cv_btn.winfo_manager() == ""
+    dlg.form.vars["name"].set("")
+    app.root.update()
+    assert dlg.reg_lbl.cget("text") == ""
+    assert dlg._reg_row.winfo_manager() == ""
+    dlg.form.vars["name"].set("Jane Roe")
+    app.root.update()
+    assert "Already in the list" in dlg.reg_lbl.cget("text")
+    assert dlg._reg_row.winfo_manager() == "pack"
+    assert dlg.open_old_cv_btn.winfo_manager() == "pack"
+
+    # Filename preview uses "original file name -> new file name"
+    lbl_text = dlg.name_lbl.cget("text")
+    assert lbl_text == "raw_scan_01.txt -> Jane Roe.txt"
+    assert "Will be saved as" not in lbl_text
+
+    # Leading zero stripped on init and on edit/assign
+    assert dlg.form.vars["phone"].get() == "7501234567"
+    dlg.form.vars["phone"].set("01234")
+    app.root.update()
+    assert dlg.form.vars["phone"].get() == "1234"
+    assert dlg.form.fields()["phone"] == ["1234"]
+    dlg.form.assign("phone", "07501234567")
+    assert dlg.form.vars["phone"].get() == "7501234567"
+
+    # Search on WhatsApp button opens wa.me URL
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    dlg.form.action_buttons["phone"].invoke()
+    assert opened == ["https://wa.me/9647501234567"]
+
+    # Candidate info button opens the popup (falls back to docpacker.info_sheet)
+    before = {str(w) for w in dlg.winfo_children()}
+    dlg.form.action_buttons["name"].invoke()
+    app.root.update()
+    popups = [w for w in dlg.winfo_children() if str(w) not in before and isinstance(w, tk.Toplevel)]
+    assert len(popups) == 1
+    assert "Candidate info - Jane Roe" in popups[0].title()
+    popups[0].destroy()
+    dlg.destroy()

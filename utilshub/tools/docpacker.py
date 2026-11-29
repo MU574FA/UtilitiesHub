@@ -234,22 +234,22 @@ class DocPacker(Tool):
         paned.pack(fill="both", expand=True, pady=(4, 4))
         left = ttk.Frame(paned)
         paned.add(left, weight=3)
-        # checks panel (left, collapsible) | documents list (right)
+        # checks panel (left, collapsible & resizable) | documents list (right)
         hdr = ttk.Frame(left)
         hdr.pack(fill="x")
         self._checks_open = True
         self._checks_btn = ttk.Button(hdr, text="◀ Hide checks", style="Tiny.TButton", command=self._toggle_checks_panel)
         self._checks_btn.pack(side="left")
-        inner = ttk.Frame(left)
+        Tooltip(self._checks_btn, "Hide or show the checks panel (drag the divider to expand or shrink)")
+        inner = ttk.PanedWindow(left, orient="horizontal")
         inner.pack(fill="both", expand=True, pady=(3, 0))
         self._inner = inner
-        inner.rowconfigure(0, weight=1)
-        inner.columnconfigure(0, weight=0, minsize=185)
-        inner.columnconfigure(1, weight=1)
+        self._checks_width = self.settings.get_int("docpacker.checks_width", 0)
         self._checks_frame = ttk.LabelFrame(inner, text="Checks (double-click ☐)", padding=4)
-        self._checks_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         tbl_host = ttk.Frame(inner)
-        tbl_host.grid(row=0, column=1, sticky="nsew")
+        inner.add(self._checks_frame, weight=0)
+        inner.add(tbl_host, weight=1)
+        inner.bind("<ButtonRelease-1>", self._save_checks_width, add="+")
         self.table = DataTable(tbl_host, [("file", "File", 115), ("type", "Document", 100), ("score", "Match", 44, "e"),
                                           ("status", "Checks", 65), ("pages", "Pg", 32, "e")], height=8,
                                on_select=self._selected, on_double=lambda i: self.edit_pages(i))
@@ -258,13 +258,20 @@ class DocPacker(Tool):
         self.table.tree.bind("<Button-3>", self._menu, add="+")
         self.table.tree.bind("<Delete>", lambda e: self.remove_selected())
         self.checks = ttk.Treeview(self._checks_frame, columns=("s", "label", "detail"), show="headings", height=9)
-        for k, h, w in (("s", "", 22), ("label", "Check", 85), ("detail", "Details", 78)):
+        c_ys = ttk.Scrollbar(self._checks_frame, orient="vertical", command=self.checks.yview)
+        c_xs = ttk.Scrollbar(self._checks_frame, orient="horizontal", command=self.checks.xview)
+        self.checks.configure(yscrollcommand=c_ys.set, xscrollcommand=c_xs.set)
+        c_ys.pack(side="right", fill="y")
+        c_xs.pack(side="bottom", fill="x")
+        for k, h, w, mw in (("s", "", 22, 16), ("label", "Check", 85, 30), ("detail", "Details", 78, 30)):
             self.checks.heading(k, text=h)
-            self.checks.column(k, width=w, stretch=(k == "detail"))
+            self.checks.column(k, width=w, minwidth=mw, stretch=(k == "detail"))
         self.checks.pack(fill="both", expand=True)
         self.checks.bind("<Double-1>", self._toggle_manual)
         for tag, col in (("fail", "err"), ("warn", "warn"), ("ok", "ok")):
             self.checks.tag_configure(tag, foreground=self.app.theme.p[col])
+        if self._checks_width > 0:
+            parent.after(80, self._restore_checks_sash)
         right = ttk.Frame(paned)
         paned.add(right, weight=2)
         bar = ttk.Frame(right)
@@ -280,13 +287,48 @@ class DocPacker(Tool):
         self.viewer.on_rotate = self._rotated
         self.app.theme.on_change(self._repaint_checks)
 
+    def _save_checks_width(self, _ev=None, persist: bool = True) -> None:
+        """Remember the current checks panel width (and optionally persist it to settings)."""
+        if not self._checks_open or not self._inner.winfo_exists():
+            return
+        try:
+            if len(self._inner.panes()) < 2:
+                return
+            pos = self._inner.sashpos(0)
+        except Exception:
+            return
+        if isinstance(pos, int) and pos > 0:
+            self._checks_width = pos
+            if persist:
+                self.settings.set("docpacker.checks_width", pos)
+
+    def _restore_checks_sash(self) -> None:
+        """Apply the saved checks panel width clamped to the available PanedWindow width."""
+        if not self._checks_open or not self._checks_width or not self._inner.winfo_exists():
+            return
+        try:
+            if len(self._inner.panes()) < 2:
+                return
+            total = self._inner.winfo_width()
+            target = (
+                max(60, min(self._checks_width, total - 80))
+                if isinstance(total, int) and total > 140
+                else max(60, self._checks_width)
+            )
+            self._inner.sashpos(0, target)
+        except Exception:
+            pass
+
     def _toggle_checks_panel(self) -> None:
         if self._checks_open:
-            self._checks_frame.grid_remove(); self._inner.columnconfigure(0, minsize=0)
+            self._save_checks_width(persist=True)
+            self._inner.forget(self._checks_frame)
             self._checks_btn.configure(text="▶ Show checks")
         else:
-            self._checks_frame.grid(); self._inner.columnconfigure(0, minsize=185)
+            self._inner.insert(0, self._checks_frame, weight=0)
             self._checks_btn.configure(text="◀ Hide checks")
+            if self._checks_width > 0:
+                self._inner.after_idle(self._restore_checks_sash)
         self._checks_open = not self._checks_open
 
     def _repaint_checks(self) -> None:
