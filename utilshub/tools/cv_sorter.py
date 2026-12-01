@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import re
+import threading
 import tkinter as tk
 import webbrowser
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from typing import Callable
 
 from ..core import ocr
 from ..core.badges import find_candidate_cvs
+from ..core.cv_compare import CvSimilarity, StoredCvMatch, compare_cvs, sort_stored_matches
 from ..core.fields import (
     ExtractContext,
     FieldEngine,
@@ -40,9 +42,10 @@ from ..core.templates import base_values, render_clipboard, render_filename, ren
 from ..core.textutil import parse_ext_list
 from ..core.watcher import FolderWatcher
 from ..ui.autocomplete import attach as autocomplete
+from ..ui.cv_compare_dialog import CvCompareDialog
 from ..ui.viewer import PageViewer
 from ..ui.visa_dialogs import show_candidate_info_popup
-from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, copy_to_clipboard, error, info, modal, style_text
+from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, copy_to_clipboard, error, info, style_text
 from .base import Command, Tool
 
 DEFAULT_EXTS = "pdf, docx, doc, txt, jpg, jpeg, png"
@@ -278,6 +281,8 @@ class Item:
     auto: bool = False
     ai_fields: list[str] = field(default_factory=list)          # labels of fields the AI filled (check them!)
     conflicts: dict[str, list[str]] = field(default_factory=dict)  # label -> what the other method found (cross-check)
+    stored_matches: list[StoredCvMatch] = field(default_factory=list)
+    best_similarity: CvSimilarity | None = None
 
 
 # --------------------------------------------------------------------------- review dialog
@@ -330,8 +335,14 @@ class ReviewDialog(tk.Toplevel):
         self.reg_lbl.pack(side="left", fill="x", expand=True)
         self.open_old_cv_btn = ttk.Button(self._reg_row, text="📄 Open old CV", style="Tiny.TButton",
                                           command=self.open_stored_cv)
-        Tooltip(self.open_old_cv_btn, "Open the previously stored CV file for this candidate")
+        Tooltip(self.open_old_cv_btn, "Compare this CV side-by-side with the previously stored CV")
         self._reg_matches: list[str] = []
+        self._stored_matches: list[StoredCvMatch] = []
+        self._compare_dlg: CvCompareDialog | None = None
+        self._sim_token: int = 0
+        self._last_checked_name: str | None = None
+        self._last_chk = None
+        self._sim_after = None
         self.warn_lbl = ttk.Label(self._warn_box, wraplength=420, justify="left")
         self.warn_lbl.pack(anchor="w", pady=(4, 0))
         self.name_lbl = ttk.Label(self.left, style="Muted.TLabel", wraplength=420)
@@ -373,6 +384,27 @@ class ReviewDialog(tk.Toplevel):
         action()
         return "break"
 
+    def destroy(self) -> None:
+        self._sim_token += 1
+        if self._sim_after is not None:
+            try:
+                self.after_cancel(self._sim_after)
+            except tk.TclError:
+                pass
+            self._sim_after = None
+        self._close_compare_dialog()
+        super().destroy()
+
+    def _close_compare_dialog(self) -> None:
+        dlg = self._compare_dlg
+        self._compare_dlg = None
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except tk.TclError:
+                pass
+
     # -- navigation
     def step(self, d: int) -> None:
         pend = [i for i in self.tool.items.values() if i.status == "review"]
@@ -383,7 +415,18 @@ class ReviewDialog(tk.Toplevel):
         self.show(pend[(cur + d) % len(pend)] if cur >= 0 or d > 0 else pend[0])
 
     def show(self, item: Item) -> None:
+        self._close_compare_dialog()
+        self._sim_token += 1
+        self._last_checked_name = None
+        self._last_chk = None
+        if self._sim_after is not None:
+            try:
+                self.after_cancel(self._sim_after)
+            except tk.TclError:
+                pass
+            self._sim_after = None
         self.item = item
+        self._stored_matches = list(item.stored_matches)
         for w in self.form_host.winfo_children():
             w.destroy()
         row_actions = {
@@ -408,7 +451,7 @@ class ReviewDialog(tk.Toplevel):
             self.copy_menu.add_command(label=rec["name"], command=lambda r=rec: self.copy(r))
         for rec in self.tool.get("links") or []:
             self.copy_menu.add_command(label=f"Link: {rec['name']}", command=lambda r=rec: self.copy(r, link=True))
-        self._refresh()
+        self._refresh(initial=True)
 
     def _first_field_value(self, key: str, kind: str) -> str:
         if not self.form:
@@ -455,45 +498,205 @@ class ReviewDialog(tk.Toplevel):
         if self.item and self.viewer:
             self.item.rotations = dict(self.viewer.rotations)
 
-    def _refresh(self) -> None:
-        if not (self.item and self.form):
-            return
+    @staticmethod
+    def _norm_path_key(path: Path) -> str:
+        try:
+            return str(path.resolve()).casefold()
+        except OSError:
+            return str(path).casefold()
+
+    def _collect_stored_matches(self, queries: list[str]) -> list[StoredCvMatch]:
+        if not (self.item and queries):
+            return []
+        hits = self.tool.find_stored_cvs(queries, exclude=self.item.path)
+        if not hits:
+            return []
+        existing: dict[str, CvSimilarity] = {}
+        for source in (self.item.stored_matches, self._stored_matches):
+            for m in source:
+                if m.similarity is not None:
+                    existing[self._norm_path_key(m.path)] = m.similarity
+        matches = [
+            StoredCvMatch(path=p, name_score=score, similarity=existing.get(self._norm_path_key(p)))
+            for score, p in hits
+        ]
+        if any(m.similarity is not None for m in matches):
+            return sort_stored_matches(matches)
+        return matches
+
+    def _update_old_cv_button(self, computing: bool = False) -> None:
+        if self._stored_matches:
+            best = self._stored_matches[0].similarity
+            if best is not None and best.overall_pct is not None:
+                self.open_old_cv_btn.configure(text=f"📄 Open old CV ({best.overall_pct}%)")
+                return
+            if computing:
+                self.open_old_cv_btn.configure(text="📄 Open old CV (…)")
+                return
+        self.open_old_cv_btn.configure(text="📄 Open old CV")
+
+    def _render_reg_status(self, chk, stored_hits: list[StoredCvMatch], *, computing: bool = False) -> None:
         p = self.app.theme.p
-        fields = self.form.fields()
-        name = (fields.get("name") or [""])[0]
-        chk = self.tool.registry().check(name) if name else None
         if chk and chk.status in ("exact", "similar"):
-            chk.best
-            self._reg_matches = [m.name for m in chk.matches[:3]]
-            self.reg_lbl.configure(foreground=p["err"] if chk.status == "exact" else p["warn"],
-                                   text=("⚠ Already in the list: " if chk.status == "exact" else "⚠ Looks similar to: ")
-                                   + ", ".join(f"{m.name} ({m.score:.0%})" for m in chk.matches[:3]))
+            self.reg_lbl.configure(
+                foreground=p["err"] if chk.status == "exact" else p["warn"],
+                text=("⚠ Already in the list: " if chk.status == "exact" else "⚠ Looks similar to: ")
+                + ", ".join(f"{m.name} ({m.score:.0%})" for m in chk.matches[:3]),
+            )
+            self._reg_row.pack(fill="x", before=self.warn_lbl)
+            self.open_old_cv_btn.pack(side="right", padx=(6, 0))
+        elif stored_hits:
+            best_hit = stored_hits[0]
+            msg = (f"⚠ Old CV found: {best_hit.path.name}" if len(stored_hits) == 1
+                   else f"⚠ {len(stored_hits)} old CVs found: {best_hit.path.name}")
+            self.reg_lbl.configure(foreground=p["warn"], text=msg)
             self._reg_row.pack(fill="x", before=self.warn_lbl)
             self.open_old_cv_btn.pack(side="right", padx=(6, 0))
         elif chk and chk.status == "new":
-            self._reg_matches = []
             self.reg_lbl.configure(foreground=p["ok"], text="✓ New name (not in the list)")
             self.open_old_cv_btn.pack_forget()
             self._reg_row.pack(fill="x", before=self.warn_lbl)
         else:
-            self._reg_matches = []
             self.reg_lbl.configure(text="")
             self.open_old_cv_btn.pack_forget()
             self._reg_row.pack_forget()
+        self._update_old_cv_button(computing=computing)
+
+    def _run_debounced_lookup(self, item: Item, name: str, queries: list[str]) -> None:
+        self._sim_after = None
+        if not self.winfo_exists() or self.item is not item:
+            return
+        self._start_stored_lookup_job(item, name, queries)
+
+    def _start_stored_lookup_job(
+        self,
+        item: Item,
+        name: str,
+        queries: list[str],
+        *,
+        preset_matches: list[StoredCvMatch] | None = None,
+    ) -> None:
+        self._sim_token += 1
+        token = self._sim_token
+        ocr_cfg = ocr.OcrConfig.from_settings(self.app.settings)
+        existing: dict[str, CvSimilarity] = {}
+        for source in (item.stored_matches, self._stored_matches, preset_matches or ()):
+            for m in source:
+                if m.similarity is not None:
+                    existing[self._norm_path_key(m.path)] = m.similarity
+        preset = (
+            [StoredCvMatch(path=m.path, name_score=m.name_score, similarity=m.similarity) for m in preset_matches]
+            if preset_matches is not None
+            else None
+        )
+
+        def work() -> None:
+            if preset is not None:
+                matches = preset
+            else:
+                hits = self.tool.find_stored_cvs(queries, exclude=item.path)
+                if token != self._sim_token:
+                    return
+                matches = [
+                    StoredCvMatch(path=p, name_score=score, similarity=existing.get(self._norm_path_key(p)))
+                    for score, p in hits
+                ]
+            if not matches:
+                self.app.bridge.call(self._on_stored_lookup_done, token, item, name, [])
+                return
+            if any(m.similarity is None for m in matches):
+                self.app.bridge.call(self._on_stored_hits_ready, token, item, name, list(matches))
+                for m in matches:
+                    if token != self._sim_token:
+                        return
+                    if m.similarity is None:
+                        m.similarity = compare_cvs(item.path, m.path, new_text=item.text, ocr_cfg=ocr_cfg)
+            if token != self._sim_token:
+                return
+            ordered = sort_stored_matches(matches)
+            self.app.bridge.call(self._on_stored_lookup_done, token, item, name, ordered)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_stored_hits_ready(self, token: int, item: Item, name: str, matches: list[StoredCvMatch]) -> None:
+        if token != self._sim_token or not self.winfo_exists() or self.item is not item:
+            return
+        self._stored_matches = list(matches)
+        self._render_reg_status(self._last_chk, matches, computing=True)
+
+    def _on_stored_lookup_done(self, token: int, item: Item, name: str, matches: list[StoredCvMatch]) -> None:
+        if token != self._sim_token or not self.winfo_exists() or self.item is not item:
+            return
+        self._stored_matches = list(matches)
+        self._render_reg_status(self._last_chk, matches, computing=False)
+        self.tool.update_item_stored_matches(item, matches, name=name)
+        if self._compare_dlg is not None:
+            try:
+                if self._compare_dlg.winfo_exists():
+                    self._compare_dlg.update_matches(matches)
+            except tk.TclError:
+                self._compare_dlg = None
+
+    def _refresh(self, initial: bool = False) -> None:
+        if not (self.item and self.form):
+            return
+        p = self.app.theme.p
+        fields = self.form.fields()
         new_name = f"{self.tool.stem_for(self.item, fields)}{self.item.path.suffix.lower()}"
         self.name_lbl.configure(text=f"{self.item.path.name} -> {new_name}")
-        miss = [s.label for s in self.tool.specs() if s.level == "required" and s.searched and not fields.get(s.key)]
+        miss = [s.label for s in self.form.specs if s.level == "required" and s.searched and not fields.get(s.key)]
         self.warn_lbl.configure(foreground=p["err"], text=("Missing required: " + ", ".join(miss)) if miss else "")
 
+        name = (fields.get("name") or [""])[0]
+        if not initial and name == self._last_checked_name:
+            return
+        self._last_checked_name = name
+        if self._sim_after is not None:
+            try:
+                self.after_cancel(self._sim_after)
+            except tk.TclError:
+                pass
+            self._sim_after = None
+        self._sim_token += 1
+
+        chk = self.tool.registry().check(name) if name else None
+        self._last_chk = chk
+        self._reg_matches = [m.name for m in chk.matches[:3]] if (chk and chk.status in ("exact", "similar")) else []
+        queries = list(dict.fromkeys([*self._reg_matches, *([name] if name else [])]))
+
+        if not queries:
+            self._stored_matches = []
+            self._render_reg_status(chk, [], computing=False)
+            self.tool.update_item_stored_matches(self.item, [], name="")
+            return
+
+        if initial and self.item.stored_matches:
+            self._stored_matches = list(self.item.stored_matches)
+            needs_compute = any(m.similarity is None for m in self._stored_matches)
+            self._render_reg_status(chk, self._stored_matches, computing=needs_compute)
+            if needs_compute:
+                self._start_stored_lookup_job(self.item, name, queries, preset_matches=self._stored_matches)
+            return
+
+        self._stored_matches = []
+        self._render_reg_status(chk, [], computing=bool(chk and chk.status in ("exact", "similar")))
+        if initial:
+            self._start_stored_lookup_job(self.item, name, queries)
+        else:
+            item_ref = self.item
+            self._sim_after = self.after(250, lambda it=item_ref, nm=name, qs=queries: self._run_debounced_lookup(it, nm, qs))
+
     def open_stored_cv(self) -> None:
-        """Find and open the previously stored CV file matching this candidate name."""
+        """Open the side-by-side comparison window against previously stored CV(s)."""
+        if not self.item:
+            return
         cur_name = self._first_field_value("name", "name")
         queries = list(dict.fromkeys([*self._reg_matches, *([cur_name] if cur_name else [])]))
         query_lbl = cur_name or (self._reg_matches[0] if self._reg_matches else "")
         if not queries:
             return
-        hits = self.tool.find_stored_cvs(queries, exclude=self.item.path if self.item else None)
-        if not hits:
+        matches = self._collect_stored_matches(queries)
+        if not matches:
             folders = self.tool.stored_cv_folders()
             if folders:
                 if confirm(self, f"No stored CV file was found for “{query_lbl}” in:\n{folders[0]}\n\n"
@@ -502,54 +705,27 @@ class ReviewDialog(tk.Toplevel):
             else:
                 info(self, f"No stored CV file was found for “{query_lbl}”. Set a destination folder in Settings > CV Sorter.")
             return
-        if len(hits) == 1 or (hits[0][0] >= 0.90 and hits[0][0] - hits[1][0] >= 0.15):
-            cv_path = hits[0][1]
-            open_path(cv_path)
-            self.app.notify(f"Opened stored CV: {cv_path.name}", "ok")
-            return
+        self._stored_matches = matches
+        self._close_compare_dialog()
+        item_ref = self.item
+        ocr_cfg = ocr.OcrConfig.from_settings(self.app.settings)
 
-        top, body = modal(self, f"Open stored CV — {query_lbl}", 540, 0)
-        top.transient(self)
-        top.bind("<Escape>", lambda _e: top.destroy())
-        ttk.Label(body, text=f"{len(hits)} matching stored CV file(s) found — choose one to open:",
-                  style="H3.TLabel").pack(anchor="w", pady=(0, 6))
-        cv_tree = ttk.Treeview(body, columns=("pct", "file", "folder"), show="headings",
-                               height=min(8, len(hits)), selectmode="browse")
-        for col, head, w in (("pct", "Match %", 70), ("file", "File", 220), ("folder", "Folder", 210)):
-            cv_tree.heading(col, text=head)
-            cv_tree.column(col, width=w, stretch=(col != "pct"))
-        path_map: dict[str, Path] = {}
-        for idx, (score, path) in enumerate(hits):
-            iid = str(idx)
-            path_map[iid] = path
-            cv_tree.insert("", "end", iid=iid, values=(f"{int(round(score * 100))}%", path.name, str(path.parent)))
-        cv_tree.pack(fill="both", expand=True, pady=(0, 8))
-        cv_tree.selection_set("0")
+        def _compute_one(m: StoredCvMatch) -> CvSimilarity:
+            return compare_cvs(item_ref.path, m.path, new_text=item_ref.text, ocr_cfg=ocr_cfg)
 
-        def _chosen() -> Path | None:
-            sel = cv_tree.selection()
-            return path_map.get(sel[0]) if sel else None
+        self._compare_dlg = CvCompareDialog(
+            self,
+            self.app,
+            item_ref.path,
+            matches,
+            candidate_label=query_lbl,
+            new_rotations=item_ref.rotations,
+            new_fix=item_ref.fix,
+            on_save_keep_both=lambda: self.save(True, conflict_override="number"),
+            on_compute_similarity=_compute_one,
+        )
 
-        def _open_sel(_e=None) -> None:
-            p = _chosen()
-            if p is not None:
-                open_path(p)
-                top.destroy()
-
-        def _reveal_sel() -> None:
-            p = _chosen()
-            if p is not None:
-                reveal(p)
-
-        cv_tree.bind("<Double-1>", _open_sel)
-        top.bind("<Return>", _open_sel)
-        bbar = ttk.Frame(body)
-        bbar.pack(fill="x")
-        ttk.Button(bbar, text="📄 Open Selected", style="Accent.TButton", command=_open_sel).pack(side="left")
-        ttk.Button(bbar, text="📂 Show in Folder", command=_reveal_sel).pack(side="left", padx=6)
-        ttk.Button(bbar, text="Close", command=top.destroy).pack(side="right")
-
-    def save(self, nxt: bool) -> None:
+    def save(self, nxt: bool, conflict_override: str | None = None) -> None:
         if not self.item:
             return
         fields = self.form.fields()
@@ -558,7 +734,7 @@ class ReviewDialog(tk.Toplevel):
             return
         self._rotated()
         done = self.item
-        if self.tool.save(done, fields):
+        if self.tool.save(done, fields, conflict_override=conflict_override):
             self.after_action(nxt)
 
     def skip(self) -> None:
@@ -817,12 +993,36 @@ class CvSorter(Tool):
                 _record(best, dest)
 
         for folder in self.stored_cv_folders():
-            for q in queries:
-                for score, path in find_candidate_cvs(folder, matched_name=q, threshold=threshold, limit=limit):
-                    _record(score, path)
+            for score, path in find_candidate_cvs(
+                folder,
+                matched_name=queries[0],
+                extra_names=queries[1:],
+                threshold=threshold,
+                limit=limit,
+            ):
+                _record(score, path)
 
         hits = sorted(best_by_path.values(), key=lambda it: (-it[0], it[1].name.casefold()))
         return hits[:max(1, limit)]
+
+    def find_and_compare_stored_cvs(
+        self,
+        names: list[str],
+        item_path: Path,
+        item_text: str = "",
+        *,
+        compute_similarity: bool = True,
+        ocr_cfg: ocr.OcrConfig | None = None,
+        limit: int = 10,
+    ) -> list[StoredCvMatch]:
+        """Find previously stored CVs matching `names` and optionally compute similarity against `item_path`."""
+        hits = self.find_stored_cvs(names, exclude=item_path, limit=limit)
+        matches = [StoredCvMatch(path=p, name_score=score) for score, p in hits]
+        if compute_similarity and matches:
+            for m in matches:
+                m.similarity = compare_cvs(item_path, m.path, new_text=item_text, ocr_cfg=ocr_cfg)
+            matches = sort_stored_matches(matches)
+        return matches
 
     # ------------------------------------------------------------------ pipeline
     def submit(self, path: Path | str, force: bool = False) -> None:
@@ -836,16 +1036,38 @@ class CvSorter(Tool):
         opts = ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=False, deskew=cfg.deskew)
         specs = self.specs()
         ctx = ExtractContext.from_settings(s)
+        reg = self.registry()
 
         def work(job):
             info_ = read_document(path, cfg, opts)
             engine = FieldEngine(specs, ctx)
             result = engine.extract_detailed(info_.text, path) if info_.text.strip() else None
-            return info_, engine, (result.values if result else {}), result
+            values = result.values if result else {}
+            cand_name = (values.get("name") or [""])[0]
+            reg_names: list[str] = []
+            if cand_name and reg.enabled:
+                chk = reg.check(cand_name)
+                if chk.status in ("exact", "similar"):
+                    reg_names = [m.name for m in chk.matches[:3]]
+            queries = list(dict.fromkeys([*reg_names, *([cand_name] if cand_name else [])]))
+            stored_matches = (
+                self.find_and_compare_stored_cvs(queries, path, info_.text, compute_similarity=True, ocr_cfg=cfg)
+                if queries
+                else []
+            )
+            return info_, engine, values, result, stored_matches
 
         def done(res):
-            info_, engine, values, result = res
-            it = Item(path, info_.text, values, fix=info_.fix or None, error=info_.error)
+            info_, engine, values, result, stored_matches = res
+            it = Item(
+                path,
+                info_.text,
+                values,
+                fix=info_.fix or None,
+                error=info_.error,
+                stored_matches=stored_matches,
+                best_similarity=(stored_matches[0].similarity if stored_matches else None),
+            )
             if result is not None:
                 label = {sp.key: sp.label for sp in engine.specs}
                 it.ai_fields = [label.get(k, k) for k in result.ai_keys()]
@@ -867,6 +1089,35 @@ class CvSorter(Tool):
         if self.built:
             self._add_row(it)
 
+    @staticmethod
+    def _format_match_problem(it: Item, chk=None) -> str:
+        sim_suffix = (
+            f" ({it.best_similarity.overall_pct}% similar)"
+            if (it.best_similarity and it.best_similarity.overall_pct is not None)
+            else ""
+        )
+        if chk is not None and chk.status in ("exact", "similar"):
+            return f"name {'already listed' if chk.status == 'exact' else 'similar to ' + chk.matches[0].name}{sim_suffix}"
+        if it.stored_matches:
+            return f"old CV found: {it.stored_matches[0].path.name}{sim_suffix}"
+        return ""
+
+    def update_item_stored_matches(self, it: Item, matches: list[StoredCvMatch], name: str | None = None) -> None:
+        it.stored_matches = list(matches)
+        it.best_similarity = matches[0].similarity if matches else None
+        effective_name = name if name is not None else (it.candidates.get("name") or [""])[0]
+        chk = self.registry().check(effective_name) if (effective_name and self.registry().enabled) else None
+        it.registry = chk.status if chk else ""
+        new_prob = self._format_match_problem(it, chk)
+        filtered = [
+            prob for prob in it.problems
+            if not prob.startswith(("name already listed", "name similar to ", "old CV found:"))
+        ]
+        if new_prob:
+            filtered.append(new_prob)
+        it.problems = filtered
+        self._update_row(it)
+
     def _problems(self, it: Item, missing: list[str]) -> None:
         it.problems = []
         if it.error:
@@ -880,11 +1131,11 @@ class CvSorter(Tool):
         if it.conflicts:
             it.problems.append("Rules and AI disagree on: " + ", ".join(it.conflicts))
         name = (it.candidates.get("name") or [""])[0]
-        if name and self.registry().enabled:
-            chk = self.registry().check(name)
-            it.registry = chk.status
-            if chk.status in ("exact", "similar"):
-                it.problems.append(f"name {'already listed' if chk.status == 'exact' else 'similar to ' + chk.matches[0].name}")
+        chk = self.registry().check(name) if (name and self.registry().enabled) else None
+        it.registry = chk.status if chk else ""
+        prob = self._format_match_problem(it, chk)
+        if prob:
+            it.problems.append(prob)
 
     def _ready(self, it: Item, missing: list[str]) -> None:
         self._problems(it, missing)
@@ -902,7 +1153,8 @@ class CvSorter(Tool):
         if self.get("popup") and (self.dialog is None or not self.dialog.winfo_exists()):
             self.open_review(it)
 
-    def save(self, it: Item, fields: dict[str, list[str]], quiet: bool = False) -> bool:
+    def save(self, it: Item, fields: dict[str, list[str]], quiet: bool = False,
+             conflict_override: str | None = None) -> bool:
         """File one CV.  `quiet`: unattended (auto-confirm) - problems go to the log and the CV waits for review, no pop-ups."""
         dest = self.dest(fields)
         if dest is None:
@@ -914,7 +1166,8 @@ class CvSorter(Tool):
         try:
             stem = self.stem_for(it, fields)
             sub = render_folder(self.get("folder_template") or "", base_values(fields, it.path))
-            target = transfer(it.path, dest / sub, stem, self.get("action"), self.get("conflict"), self.app.journal, self.id,
+            conflict = conflict_override or self.get("conflict")
+            target = transfer(it.path, dest / sub, stem, self.get("action"), conflict, self.app.journal, self.id,
                               note=(fields.get("name") or [""])[0])
             if target is not None and it.rotations:                     # turn the FILED file: the original is never edited
                 try:

@@ -711,6 +711,7 @@ def find_candidate_cvs(
     matched_name: str = "",
     en_name: str = "",
     ar_name: str = "",
+    extra_names: tuple[str, ...] | list[str] = (),
     badge_no: str = "",
     threshold: float = 0.55,
     limit: int = 10,
@@ -720,7 +721,8 @@ def find_candidate_cvs(
     if not root.is_dir():
         return []
 
-    queries = list(dict.fromkeys(q.strip() for q in (matched_name, en_name, ar_name) if q and q.strip()))
+    queries = list(dict.fromkeys(q.strip() for q in (matched_name, en_name, ar_name, *extra_names) if q and q.strip()))
+    prepared_queries = [(q, [t for t in prep_name(q).tokens if len(t) >= 2]) for q in queries]
     bn_digits = re.sub(r"\D", "", (badge_no or "").translate(_AR_TO_EN_DIGITS))
     results: list[tuple[float, Path]] = []
 
@@ -732,9 +734,7 @@ def find_candidate_cvs(
         cand_texts = [s for s in (stem_clean, parent_clean, f"{parent_clean} {stem_clean}".strip()) if s]
 
         best = 0.0
-        for q in queries:
-            qp = prep_name(q)
-            q_tokens = [t for t in qp.tokens if len(t) >= 2]
+        for q, q_tokens in prepared_queries:
             for cand in cand_texts:
                 s = _name_similarity_score(q, cand)
                 if s < 0.92 and len(q_tokens) >= 2:

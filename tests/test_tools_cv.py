@@ -177,22 +177,30 @@ def test_cv_sorter_review_buttons_label_and_phone_zero_strip(app, monkeypatch):
     assert dlg._reg_row.winfo_manager() == "pack"
     assert dlg.open_old_cv_btn.winfo_manager() == "pack"
 
-    # Clicking "Open old CV" opens the stored CV file (excluding the incoming file)
-    opened_files: list[Path] = []
-    monkeypatch.setattr(cv_mod, "open_path", lambda p: opened_files.append(Path(p)))
-    dlg.open_old_cv_btn.invoke()
-    assert opened_files == [old_cv]
+    # Clicking "Open old CV" opens the side-by-side comparison window (single match -> no compact list panel)
+    from utilshub.ui.cv_compare_dialog import CvCompareDialog
 
-    # When multiple stored CVs are close matches, clicking opens the picker modal
-    old_cv_2 = sorted_dir / "Jane Roe Resume.pdf"
-    old_cv_2.write_bytes(b"%PDF-1.4 old2")
-    before_pick = {str(w) for w in dlg.winfo_children()}
+    before_cmp = {str(w) for w in dlg.winfo_children()}
     dlg.open_old_cv_btn.invoke()
     app.root.update()
-    pickers = [w for w in dlg.winfo_children() if str(w) not in before_pick and isinstance(w, tk.Toplevel)]
-    assert len(pickers) == 1
-    assert "Open stored CV" in pickers[0].title()
-    pickers[0].destroy()
+    cmp_wins = [w for w in dlg.winfo_children() if str(w) not in before_cmp and isinstance(w, CvCompareDialog)]
+    assert len(cmp_wins) == 1
+    assert cmp_wins[0].list_panel is None
+    assert cmp_wins[0].match_tree is None
+    cmp_wins[0].destroy()
+
+    # When multiple stored CVs match, the comparison window shows the compact list panel
+    old_cv_2 = sorted_dir / "Jane Roe Resume.pdf"
+    old_cv_2.write_bytes(b"%PDF-1.4 old2")
+    before_multi = {str(w) for w in dlg.winfo_children()}
+    dlg.open_old_cv_btn.invoke()
+    app.root.update()
+    multi_wins = [w for w in dlg.winfo_children() if str(w) not in before_multi and isinstance(w, CvCompareDialog)]
+    assert len(multi_wins) == 1
+    assert multi_wins[0].list_panel is not None
+    assert multi_wins[0].match_tree is not None
+    assert len(multi_wins[0].match_tree.get_children()) == 2
+    multi_wins[0].destroy()
 
     # Changing to a new name hides the "Open old CV" button; clearing name hides the whole row
     dlg.form.vars["name"].set("Completely New Person")
@@ -238,4 +246,215 @@ def test_cv_sorter_review_buttons_label_and_phone_zero_strip(app, monkeypatch):
     assert len(popups) == 1
     assert "Candidate info - Jane Roe" in popups[0].title()
     popups[0].destroy()
+    dlg.destroy()
+
+
+def _make_pdf(path: Path, lines: list[str]) -> None:
+    import pymupdf as fitz
+
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    y = 72
+    for line in lines:
+        page.insert_text((72, y), line, fontsize=12)
+        y += 20
+    doc.save(str(path))
+    doc.close()
+
+
+def test_cv_sorter_similarity_no_names_list_pauses_clean_mode_and_notes(app):
+    """Finding a stored CV pauses clean auto-confirm even without a names list, and shows % on button & Notes."""
+    work = Path(tempfile.mkdtemp())
+    sorted_dir = work / "Sorted"
+    sorted_dir.mkdir()
+    old_cv = sorted_dir / "John Smith.txt"
+    old_cv.write_text(CV, encoding="utf-8")
+
+    incoming_cv = work / "incoming_john.txt"
+    incoming_cv.write_text(CV, encoding="utf-8")
+
+    app.settings.set("match.names_list_path", "")
+    app.settings.set("cv_sorter.watch_folder", str(work))
+    app.settings.set("cv_sorter.auto_mode", "clean")
+    app.settings.set("cv_sorter.popup", False)
+    app.show_tool("cv_sorter")
+    tool = app.tools["cv_sorter"]
+    tool.process_folder()
+
+    assert pump(app, lambda: len(tool.items) == 1)
+    item = next(iter(tool.items.values()))
+    assert item.status == "review"
+    assert item.best_similarity is not None and item.best_similarity.overall_pct == 100
+    assert any("100% similar" in p for p in item.problems)
+
+    row_vals = tool.table.tree.item(item.iid, "values")
+    assert any("100% similar" in str(v) for v in row_vals)
+
+    tool.open_review(item)
+    app.root.update()
+    dlg = tool.dialog
+    assert dlg is not None and dlg.winfo_exists()
+    assert dlg.open_old_cv_btn.winfo_manager() == "pack"
+    assert "100%" in dlg.open_old_cv_btn.cget("text")
+    assert "Old CV found" in dlg.reg_lbl.cget("text")
+    dlg.destroy()
+
+
+def test_cv_compare_dialog_breakdown_multi_switch_and_save_keep_both(app):
+    """Comparison window displays Overall/Text/Visual %, switches multi-matches live, and Save & keep both preserves both."""
+    from utilshub.tools.cv_sorter import Item
+    from utilshub.ui.cv_compare_dialog import CvCompareDialog
+
+    work = Path(tempfile.mkdtemp())
+    sorted_dir = work / "Sorted"
+    sorted_dir.mkdir()
+
+    base_lines = [
+        "John Smith",
+        "Senior Software Engineer at Acme Inc.",
+        "Email: john.smith@example.com",
+        "Phone: +1 415 555 0134",
+        "Skills: Python, SQL, Docker, Kubernetes",
+        "8 years of experience",
+    ]
+    old_exact = sorted_dir / "John Smith.pdf"
+    _make_pdf(old_exact, base_lines)
+    old_diff = sorted_dir / "John Smith Archive.pdf"
+    _make_pdf(old_diff, [
+        "John Smith",
+        "Pastry Chef and Kitchen Manager",
+        "Skills: Baking, French Pastry, Catering",
+        "12 years in hospitality",
+    ])
+    new_pdf = work / "incoming.pdf"
+    _make_pdf(new_pdf, base_lines + ["Updated 2026: Staff Platform Engineer"])
+
+    app.settings.set("match.names_list_path", "")
+    app.settings.set("cv_sorter.watch_folder", str(work))
+    app.settings.set("cv_sorter.conflict", "overwrite")
+    app.settings.set("cv_sorter.popup", False)
+    app.show_tool("cv_sorter")
+    tool = app.tools["cv_sorter"]
+
+    item = Item(
+        new_pdf,
+        text="\n".join(base_lines + ["Updated 2026: Staff Platform Engineer"]),
+        candidates={"name": ["John Smith"], "email": ["john.smith@example.com"], "phone": ["+1 415 555 0134"]},
+    )
+    tool._register(item)
+    tool.open_review(item)
+    dlg = tool.dialog
+    assert dlg is not None
+
+    # Wait for background similarity calculation to finish
+    assert pump(app, lambda: "%" in dlg.open_old_cv_btn.cget("text"))
+    assert item.best_similarity is not None
+    assert item.best_similarity.overall_pct is not None
+    assert item.best_similarity.text_pct is not None
+    assert item.best_similarity.visual_pct is not None
+
+    # Notes column in main table updated with similarity %
+    row_vals = tool.table.tree.item(item.iid, "values")
+    assert any("% similar" in str(v) for v in row_vals)
+
+    # Open comparison window
+    dlg.open_old_cv_btn.invoke()
+    app.root.update()
+    cmp_dlg = dlg._compare_dlg
+    assert isinstance(cmp_dlg, CvCompareDialog) and cmp_dlg.winfo_exists()
+
+    # Single-view layout (no notebook tabs), header shows Overall, Text, Visual breakdown
+    assert "Overall:" in cmp_dlg.overall_lbl.cget("text") and "%" in cmp_dlg.overall_lbl.cget("text")
+    assert "Text:" in cmp_dlg.text_lbl.cget("text") and "%" in cmp_dlg.text_lbl.cget("text")
+    assert "Visual / Layout:" in cmp_dlg.visual_lbl.cget("text") and "%" in cmp_dlg.visual_lbl.cget("text")
+    assert cmp_dlg.match_tree is not None and len(cmp_dlg.match_tree.get_children()) == 2
+
+    # Switch to second match in compact list panel -> updates header & stored preview path
+    first_overall = cmp_dlg.overall_lbl.cget("text")
+    cmp_dlg.match_tree.selection_set("1")
+    cmp_dlg.match_tree.event_generate("<<TreeviewSelect>>")
+    app.root.update()
+    assert cmp_dlg.selected_index == 1
+    assert cmp_dlg.overall_lbl.cget("text") != first_overall
+
+    # Save & keep both closes comparison window and preserves both existing and new files even under conflict="overwrite"
+    cmp_dlg.save_both_btn.invoke()
+    app.root.update()
+    assert not cmp_dlg.winfo_exists()
+    assert item.status == "saved"
+    assert old_exact.exists()
+    assert (sorted_dir / "John Smith (2).pdf").exists()
+    if dlg.winfo_exists():
+        dlg.destroy()
+
+
+def test_cv_sorter_form_typing_does_not_scan_synchronously(app, monkeypatch):
+    """Editing form fields must not scan stored CVs or re-check registry synchronously on the UI thread."""
+    import threading
+    from utilshub.tools.cv_sorter import Item
+
+    work = Path(tempfile.mkdtemp())
+    sorted_dir = work / "Sorted"
+    sorted_dir.mkdir()
+    old_cv = sorted_dir / "John Smith.txt"
+    old_cv.write_text(CV, encoding="utf-8")
+    new_cv = work / "incoming.txt"
+    new_cv.write_text(CV, encoding="utf-8")
+
+    names_list = work / "names.txt"
+    names_list.write_text("John Smith\n", encoding="utf-8")
+    app.settings.set("match.names_list_path", str(names_list))
+    app.settings.set("cv_sorter.watch_folder", str(work))
+    app.settings.set("cv_sorter.popup", False)
+    app.show_tool("cv_sorter")
+    tool = app.tools["cv_sorter"]
+
+    item = Item(
+        new_cv,
+        text=CV,
+        candidates={"name": ["Alice"], "phone": ["7501112233"], "email": ["a@b.com"], "job_title": ["Engineer"]},
+    )
+    tool._register(item)
+    tool.open_review(item)
+    dlg = tool.dialog
+    assert dlg is not None
+    assert pump(app, lambda: dlg._sim_after is None)
+
+    main_thread_id = threading.get_ident()
+    find_threads: list[int] = []
+    orig_find = tool.find_stored_cvs
+
+    def spy_find(*args, **kwargs):
+        find_threads.append(threading.get_ident())
+        return orig_find(*args, **kwargs)
+
+    monkeypatch.setattr(tool, "find_stored_cvs", spy_find)
+
+    reg_checks: list[str] = []
+    reg = tool.registry()
+    orig_check = reg.check
+
+    def spy_check(name: str, *args, **kwargs):
+        reg_checks.append(name)
+        return orig_check(name, *args, **kwargs)
+
+    monkeypatch.setattr(reg, "check", spy_check)
+
+    # Editing non-name fields must never trigger registry check or stored CV scan
+    for key, val in (("phone", "7509998877"), ("email", "new@example.com"), ("job_title", "Lead Engineer")):
+        dlg.form.vars[key].set(val)
+        app.root.update()
+    assert reg_checks == []
+    assert find_threads == []
+
+    # Rapidly editing the name field must not scan synchronously on the main thread
+    for prefix in ("J", "Jo", "Joh", "John", "John ", "John S", "John Sm", "John Smith"):
+        dlg.form.vars["name"].set(prefix)
+        app.root.update()
+    assert find_threads == []
+
+    # After debounce settles, lookup runs off the UI thread and updates the button with %
+    assert pump(app, lambda: "%" in dlg.open_old_cv_btn.cget("text"))
+    assert len(find_threads) == 1
+    assert find_threads[0] != main_thread_id
     dlg.destroy()
