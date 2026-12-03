@@ -190,17 +190,48 @@ def safe_ocr(image: Image.Image, cfg: OcrConfig) -> str:
 def ocr_mrz(image: Image.Image, cfg: OcrConfig) -> str:
     """Second OCR pass with a restricted alphabet (plain OCR turns the '<' filler into letters)."""
     try:
+        from .mrz import parse_mrz
+
         engine = _engine(cfg)
-        im = image.copy()
-        im.thumbnail((2400, 2400))
-        txt = engine.image_to_string(
-            ImageOps.autocontrast(im.convert("L")), lang="eng",
-            config="--psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
-        out = []
-        for line in (re.sub(r"\s+", "", x) for x in txt.splitlines()):
-            if len(line) >= 30:
-                out.append(line.ljust(44, "<")[:44] if line.startswith("P<") and 40 <= len(line) <= 47 else line)
-        return "\n".join(out)
+
+        def _run_mrz_pass(im: Image.Image) -> list[str]:
+            work = im.copy()
+            if work.width < 1800:
+                scale = min(3.0, 1800 / max(1, work.width))
+                work = work.resize((max(1, int(work.width * scale)), max(1, int(work.height * scale))),
+                                   Image.Resampling.LANCZOS)
+            work.thumbnail((2400, 2400))
+            txt = engine.image_to_string(
+                ImageOps.autocontrast(work.convert("L")), lang="eng",
+                config="--psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<")
+            lines: list[str] = []
+            for line in (re.sub(r"\s+", "", x).replace("«", "<") for x in txt.splitlines()):
+                if len(line) >= 30:
+                    if re.match(r"P[A-Z<][A-Z]{3}", line) and 40 <= len(line) <= 47:
+                        line = line.ljust(44, "<")[:44]
+                    lines.append(line)
+            return lines
+
+        w, h = image.size
+        crop_lines: list[str] = []
+        if h >= 100:
+            bottom = image.crop((0, int(h * 0.62), w, h))
+            crop_lines = _run_mrz_pass(bottom)
+            crop_txt = "\n".join(crop_lines)
+            mz = parse_mrz(crop_txt) if crop_lines else None
+            if (mz and mz["has_line2"]) or (
+                any(re.match(r"P[A-Z<][A-Z]{3}", ln) for ln in crop_lines)
+                and sum(1 for ln in crop_lines if len(ln) >= 35) >= 2
+            ):
+                return crop_txt
+        full_lines = _run_mrz_pass(image)
+        seen: set[str] = set()
+        merged: list[str] = []
+        for ln in crop_lines + full_lines:
+            if ln not in seen:
+                seen.add(ln)
+                merged.append(ln)
+        return "\n".join(merged)
     except Exception:
         return ""
 

@@ -803,6 +803,8 @@ def builtin_fields() -> list[FieldDef]:
         FieldDef("badge_extractor.filename_template", "Badge Extractor: filename template", ext,
                  default_enabled=False,
                  description="Output filename pattern (e.g. {ar_name}-{en_name}-{badge_no}-{job_title})."),
+        FieldDef("candidate_lookup.query", "Candidate Lookup: search box", "Candidate Lookup",
+                 description="Search candidates by name, phone, passport, email, or badge number."),
     ]
 
 

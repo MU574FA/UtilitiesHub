@@ -63,13 +63,24 @@ def parse_mrz(text: str) -> dict | None:
 
 
 def looks_like_passport(text: str) -> bool:
-    return bool(re.search(r"passport|nationality|date of birth|surname|given names", text, re.I)) or text.count("<") >= 5
+    if re.search(
+        r"passport|passeport|pasaporte|reisepass|جواز|nationality|date of birth|date of expiry|place of birth|issuing authority|surname|given names",
+        text,
+        re.I,
+    ):
+        return True
+    if text.count("<") + text.count("«") >= 4:
+        return True
+    flat = re.sub(r"\s+", "", text.upper().replace("«", "<"))
+    return bool(re.search(r"P[A-Z<][A-Z]{3}[A-Z<]{5,}<<", flat))
 
 
 def extract_surname(text: str) -> tuple[str, str]:
     """Return (surname, source). An empty surname means none could be found / the passport shows none."""
-    flat = re.sub(r"\s+", "", text.upper())
+    flat = re.sub(r"\s+", "", text.upper().replace("«", "<"))
     m = re.search(r"P<([A-Z]{3})([A-Z<]{3,})", flat)           # MRZ line 1
+    if not m:
+        m = re.search(r"P[A-Z<]([A-Z]{3})([A-Z<]*<<[A-Z<]*)", flat)
     if m:
         rest = m.group(2)
         if rest.startswith("<<"):

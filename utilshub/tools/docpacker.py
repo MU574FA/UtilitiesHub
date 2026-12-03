@@ -91,7 +91,7 @@ class DocPacker(Tool):
     def options(cls) -> list[Opt]:
         return [
             Opt("docpacker.input_folder", "", "Input folder", "folder", section="Folders",
-                help="Default folder when clicking Add files, Add folder or WhatsApp ZIP."),
+                help="Folder loaded by 'Process folder now', and default folder when clicking Add files, Add folder or WhatsApp ZIP."),
             Opt("docpacker.output_folder", "", "Output folder (save packages to)", "folder", section="Folders",
                 help="Where built PDF packages are saved (empty = next to the first file)."),
             Opt("docpacker.doctypes", default_doctypes(), "Document types", "record", editor="doctypes",
@@ -190,7 +190,8 @@ class DocPacker(Tool):
         # -- toolbar (actions, grouped) ------------------------------------------------------------
         bar = ttk.Frame(parent)
         bar.pack(fill="x")
-        for text, cmd, tip in (("Add files…", self.pick_files, "Add the person's documents"),
+        for text, cmd, tip in (("▶ Process folder now", self.process_folder, "Load all documents from your configured Input folder"),
+                               ("Add files…", self.pick_files, "Add the person's documents"),
                                ("Add folder…", self.pick_folder, "Add every document in a folder"),
                                ("💬 WhatsApp ZIP…", self.open_whatsapp, "Take documents (and the name / phone) from a WhatsApp export")):
             b = ttk.Button(bar, text=text, command=cmd)
@@ -452,11 +453,27 @@ class DocPacker(Tool):
         self._after = self.frame.after(500, lambda: self.recheck())
 
     # ------------------------------------------------------------------ AI-filled cover boxes
-    @staticmethod
-    def _folder_name_guess(first_file: str) -> str:
+    _NON_PERSON_DIRS = frozenset({
+        "documents", "downloads", "desktop", "scans", "input", "docs input", "docs",
+        "inbox", "incoming", "temp", "tmp", "new folder", "whatsapp", "files",
+    })
+
+    def _folder_name_guess(self, first_file: str) -> str:
         """A folder named after the person is a good guess for the name (the classic, rules-based way)."""
-        parent = Path(first_file).parent.name
-        return parent if parent and parent.lower() not in ("documents", "downloads", "desktop", "scans") else ""
+        if not first_file:
+            return ""
+        parent_path = Path(first_file).parent
+        parent = parent_path.name
+        if not parent or parent.lower() in self._NON_PERSON_DIRS:
+            return ""
+        inp = str(self.get("input_folder") or "").strip() if hasattr(self, "settings") else ""
+        if inp:
+            try:
+                if parent_path.resolve() == Path(inp).resolve():
+                    return ""
+            except OSError:
+                pass
+        return parent
 
     def _var_for(self, key: str) -> tk.StringVar | None:
         if key == "name":
@@ -557,6 +574,40 @@ class DocPacker(Tool):
         if paths:
             self.add_paths(list(paths))
 
+    def process_folder(self) -> None:
+        """Load and recognise all supported documents (and WhatsApp ZIPs) from the configured Input folder."""
+        folder_str = str(self.get("input_folder") or "").strip()
+        if not folder_str or not Path(folder_str).is_dir():
+            if not confirm(self.frame, "No existing input folder is set yet.\n\nChoose an input folder now?"):
+                return
+            chosen = filedialog.askdirectory(title="Choose Doc Packer input folder", initialdir=self.input_dir())
+            if not chosen:
+                return
+            self.put("input_folder", chosen)
+            folder_str = chosen
+        folder = Path(folder_str)
+        supported = set(supported_extensions())
+        it = folder.rglob("*") if self.get("recursive") else folder.glob("*")
+        docs: list[str] = []
+        zips: list[str] = []
+        for f in sorted(it):
+            if not f.is_file() or f.name.startswith(("~$", ".")):
+                continue
+            suf = f.suffix.lower()
+            if suf == ".zip":
+                zips.append(str(f))
+            elif suf in supported:
+                docs.append(str(f))
+        if not docs and not zips:
+            info_box(self.frame, f"No supported documents found in “{folder.name}”.")
+            return
+        fresh_docs = [f for f in docs if f not in self.entries]
+        if not fresh_docs and not zips:
+            self.app.notify(f"All files in {folder.name} are already loaded.", "info")
+            return
+        self.log(f"Processing input folder: {folder}", "info")
+        self.add_paths([str(folder), *zips])
+
     def pick_folder(self) -> None:
         folder = filedialog.askdirectory(title="Folder with the person's documents", initialdir=self.input_dir())
         if folder:
@@ -573,7 +624,10 @@ class DocPacker(Tool):
             self._remember_import_dir(p)
             if p.is_dir():
                 it = p.rglob("*") if self.get("recursive") else p.glob("*")
-                files.extend(str(f) for f in sorted(it) if f.is_file() and f.suffix.lower() in supported)
+                files.extend(
+                    str(f) for f in sorted(it)
+                    if f.is_file() and not f.name.startswith(("~$", ".")) and f.suffix.lower() in supported
+                )
             elif p.is_file():
                 files.append(str(p))
         files = [f for f in dict.fromkeys(files) if f not in self.entries]
@@ -619,6 +673,7 @@ class DocPacker(Tool):
                              on_error=lambda m: self.log(f"Reading failed: {m}", "error"), serial_key="docpacker.read")
 
     def _read_done(self, results) -> None:
+        batch: list[Entry] = []
         for path, info in results or []:
             e = self.entries.get(path)
             if e is None:
@@ -626,7 +681,8 @@ class DocPacker(Tool):
             e.info, e.busy = info, False
             if info.kind == "pdf" and info.page_rot:
                 e.rot = {i: r % 360 for i, r in enumerate(info.page_rot) if r % 360}
-            self._recognise(e)
+            batch.append(e)
+        self._recognise_batch(batch)
         self._dedupe_notice()
         if self.get("auto_split"):
             thr = self.settings.get_int("match.fuzzy_threshold", 80) / 100
@@ -783,10 +839,13 @@ class DocPacker(Tool):
 
     def _wa_cleanup(self) -> None:
         """Delete the unzipped copies (chats are private); the ZIPs are never touched."""
+        dirs = getattr(self, "_wa_dirs", None)
+        if not dirs:
+            return
         import shutil
-        for d in list(self._wa_dirs):
+        for d in list(dirs):
             shutil.rmtree(d, ignore_errors=True)
-        self._wa_dirs.clear()
+        dirs.clear()
 
     def _dedupe_notice(self) -> None:
         seen: dict[str, str] = {}
@@ -810,6 +869,21 @@ class DocPacker(Tool):
             self._ai_warned.add((e.key, rec.error))
             self.log(f"{e.name}: {rec.error} - the other method was used", "warn")
 
+    def _recognise_batch(self, entries: list[Entry]) -> None:
+        """Recognise a batch of entries in margin-first order so unambiguous docs claim types first."""
+        auto_entries = [e for e in entries if e.auto and e.info is not None and not e.info.error]
+        if not auto_entries:
+            return
+        thr = self.settings.get_int("match.fuzzy_threshold", 80) / 100
+        for e in auto_entries:
+            e.dtype = UNASSIGNED
+        ordered = aidocs.batch_order(self._types, [(e.key, e.info, e.name) for e in auto_entries], thr)
+        by_key = {e.key: e for e in auto_entries}
+        for key in ordered:
+            e = by_key.get(key)
+            if e is not None:
+                self._recognise(e)
+
     def _evaluate(self, e: Entry, ctx: CheckContext) -> None:
         e.results = []
         t = self._type(e.dtype)
@@ -827,11 +901,11 @@ class DocPacker(Tool):
         if not self.built:
             return
         ctx = self._context()
+        if reassign:
+            self._recognise_batch([e for e in self.entries.values() if not e.busy and e.auto])
         for e in self.entries.values():
             if e.busy:
                 continue
-            if reassign and e.auto:
-                self._recognise(e)
             self._evaluate(e, ctx)
             self._refresh_row(e)
         self._refresh_summary()
@@ -915,6 +989,8 @@ class DocPacker(Tool):
             self.checks.insert("", "end", values=("✘", "Could not read the file", e.info.error), tags=("fail",))
         if e.auto and e.src == "ai":
             self.checks.insert("", "end", values=("✨", "Recognised by the AI", e.reason or "no reason given"))
+        elif e.auto and e.src == "rules" and e.reason:
+            self.checks.insert("", "end", values=("ℹ", "Auto-recognised", e.reason))
         if e.conflict:
             other = self._type(e.conflict)
             self.checks.insert("", "end", values=("⚠", "The other method disagrees",
@@ -1501,7 +1577,8 @@ class DocPacker(Tool):
 
     # ------------------------------------------------------------------ app integration
     def commands(self) -> list[Command]:
-        return [Command("docpacker.add", "Doc Packer: add files", self.pick_files, self.title, "documents package"),
+        return [Command("docpacker.process_folder", "Doc Packer: process input folder now", self.process_folder, self.title, "input folder scan"),
+                Command("docpacker.add", "Doc Packer: add files", self.pick_files, self.title, "documents package"),
                 Command("docpacker.build", "Doc Packer: build package", self.build_package, self.title, "pdf merge"),
                 Command("docpacker.recheck", "Doc Packer: re-check all files", self.recheck, self.title)]
 

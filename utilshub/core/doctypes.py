@@ -26,8 +26,8 @@ from .fuzzy import FuzzyIndex
 from .imaging import open_rgb
 from .mrz import extract_surname, parse_mrz, passport_expiry_date
 from .readers import DocInfo
-from .rules import LEVEL_STATUS, Rule, evaluate_rule, score_rules
-from .textutil import norm_ascii
+from .rules import LEVEL_STATUS, Rule, evaluate_rule, parse_keywords, score_rules
+from .textutil import arabic_fold, fold_accents, norm_ascii
 
 LEVEL_TO_STATUS = LEVEL_STATUS        # required->fail recommended->warn optional->info
 
@@ -118,28 +118,315 @@ def from_legacy(old: dict) -> DocType:
 
 
 # --------------------------------------------------------------------------- scoring
-def score_doctype(dtype: DocType, info: DocInfo, filename: str = "", threshold: float = 0.8,
-                  index: FuzzyIndex | None = None) -> float:
-    """0..1 confidence that `info` is a `dtype` document."""
+_WORD_RE = re.compile(r"[A-Za-z\u0600-\u06FF]{3,}")
+_SHORT_STEM_WORDS = frozenset({
+    "bank", "date", "name", "page", "card", "cert", "visa", "form", "test", "copy", "scan", "sign", "work", "file",
+})
+_PASSPORT_REF_RE = re.compile(r"\bpassport\s*(?:no\.?|num(?:ber)?|#|id)\b", re.I)
+_PASSPORT_WORD_RE = re.compile(r"\bpassport\b", re.I)
+_PASSPORT_EXTRA_RE = re.compile(r"\b(?:date of expiry|date of issue|place of birth|issuing authority)\b|جواز\s*سفر", re.I)
+_IBAN_COMPACT_RE = re.compile(r"(?<![A-Z0-9])[A-Z]{2}\d{2}[A-Z0-9]{11,30}(?![A-Z0-9])")
+_BANK_ACCT_RE = re.compile(r"\b(?:a/c|acct\.?|account)\s*(?:no\.?|num(?:ber)?|#)\b", re.I)
+_BANK_GROUPS: list[tuple[str, re.Pattern]] = [
+    ("SWIFT/BIC", re.compile(r"\b(?:swift|bic)\b", re.I)),
+    ("branch/routing", re.compile(r"\b(?:branch\s*(?:code|name)?|sort\s*code|routing\s*(?:no|number)|ifsc|aba)\b", re.I)),
+    ("account details", re.compile(r"\b(?:account\s*(?:holder|title|name|details|summary|confirmation)|beneficiary)\b", re.I)),
+    ("bank account", re.compile(r"\b(?:current\s+account|savings?\s+account|salary\s+account|checking\s+account|bank\s+(?:confirmation|statement|letter|certificate|account))\b", re.I)),
+    ("Arabic bank term", re.compile(r"(?:ايبان|حساب\s*بنكي|كشف\s*حساب|مصرف|سويفت)")),
+]
+_MEDICAL_GROUPS: list[tuple[str, re.Pattern]] = [
+    ("IGRA/TB", re.compile(r"\b(?:igra|quantiferon|qft|t[\- ]?spot|interferon[\- ]?gamma|tuberculosis|mantoux)\b", re.I)),
+    ("HIV", re.compile(r"\b(?:anti[\- ]?hiv|hiv(?:[\- ]?[12])?)\b", re.I)),
+    ("HCV", re.compile(r"\b(?:anti[\- ]?hcv|hcv|hepatitis\s*c)\b", re.I)),
+    ("HBsAg", re.compile(r"\b(?:hbs\s*ag|hepatitis\s*b)\b", re.I)),
+    ("lab/clinical", re.compile(
+        r"\b(?:vdrl|rpr|syphilis|malaria|chest\s*x[\- ]?ray|serology|ha?ematology|biochemistry|pathology|"
+        r"urinalysis|non[\- ]?reactive|reference\s*range|medically\s*fit|fit\s*for\s*(?:work|employment|duty)|"
+        r"diagnostic\s*(?:cent(?:er|re)|lab)|clinical\s*lab|medical\s*(?:exam(?:ination)?|certificate|fitness|check[\- ]?up))\b",
+        re.I,
+    )),
+    ("Arabic medical", re.compile(r"(?:تقرير\s*طبي|فحص\s*طبي|مختبر|لائق\s*طبيا|التهاب\s*الكبد)")),
+]
+_FACE_CACHE: dict[tuple[str, str], int | None] = {}
+_FACE_CACHE_MAX = 200
+
+
+def text_stats(text: str) -> tuple[int, int]:
+    """Return (word_count, char_count) of real alphabetic/Arabic words (ignoring OCR symbol noise)."""
+    words = _WORD_RE.findall(text or "")
+    return len(words), sum(len(w) for w in words)
+
+
+def _ocr_clean_letters(text: str) -> str:
+    """Fix digits embedded inside alphabetic words (e.g. PASSP0RT -> PASSPORT, MED1CAL -> MEDICAL)."""
+    if not text:
+        return ""
+    out = re.sub(r"(?<=[A-Za-z])0(?=[A-Za-z])", "o", text)
+    out = re.sub(r"(?<=[A-Za-z])1(?=[A-Za-z])", "i", out)
+    out = re.sub(r"(?<=[A-Za-z])5(?=[A-Za-z])", "s", out)
+    return re.sub(r"(?<=[A-Za-z])8(?=[A-Za-z])", "b", out)
+
+
+def _detect_photo_face(info: DocInfo) -> int | None:
+    """Fast cached OpenCV frontal-face count for image files, or None when unavailable."""
+    if info.kind != "image":
+        return None
+    if not info.img_bytes and not (info.path and Path(info.path).is_file()):
+        return None
+    cache_key = (info.path, info.hash) if info.hash else None
+    if cache_key is not None and cache_key in _FACE_CACHE:
+        return _FACE_CACHE[cache_key]
+    count: int | None = None
+    try:
+        import cv2
+        import numpy as np
+
+        src = info.img_bytes or info.path
+        img = open_rgb(src)
+        img.thumbnail((500, 500))
+        gray = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2GRAY)
+        cc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        count = len(cc.detectMultiScale(gray, 1.1, 5, minSize=(30, 30)))
+    except Exception:
+        count = None
+    if cache_key is not None:
+        if len(_FACE_CACHE) >= _FACE_CACHE_MAX:
+            _FACE_CACHE.pop(next(iter(_FACE_CACHE)))
+        _FACE_CACHE[cache_key] = count
+    return count
+
+
+def _short_contains_hit(variants: list[str], text: str, ignore_case: bool) -> bool:
+    """Guard short (<=4 char) alphabetic tokens inside 'contains' rules against interior substring false positives."""
+    flags = re.I if ignore_case else 0
+    for v in variants:
+        vs = v.strip()
+        if not vs:
+            continue
+        if len(vs) <= 4 and vs.isalpha():
+            pat = rf"(?<![A-Za-z]){re.escape(vs)}" + ("" if vs.lower() in _SHORT_STEM_WORDS else r"(?![A-Za-z])")
+            if re.search(pat, text, flags):
+                return True
+        else:
+            if re.search(re.escape(vs), text, flags):
+                return True
+    return False
+
+
+@dataclass
+class ScoreDetail:
+    score: float = 0.0
+    raw: float = 0.0
+    text_hits: float = 0.0
+    strong_hits: float = 0.0
+    reasons: list[str] = field(default_factory=list)
+
+
+def explain_doctype(dtype: DocType, info: DocInfo, filename: str = "", threshold: float = 0.8,
+                    index: FuzzyIndex | None = None) -> ScoreDetail:
+    """Score `info` against `dtype` and explain why (score, raw weight, strong hits, reasons)."""
     if dtype.kinds and info.kind not in dtype.kinds:
-        return 0.0
-    text_rules = [r for r in dtype.signals if r.scope == "text"]
-    name_rules = [r for r in dtype.signals if r.scope == "filename" and r.enabled]
-    if any(r.enabled for r in text_rules):
-        if index is None and any(r.fuzzy for r in text_rules):
-            index = FuzzyIndex(info.text)
-        sc, _ = score_rules(text_rules, info.text, "", dtype.min_signals, threshold, index)
-    else:
-        sc = 0.0
+        return ScoreDetail()
+    text = info.text or ""
+    text_rules = [r for r in dtype.signals if r.enabled and r.scope == "text"]
+    name_rules = [r for r in dtype.signals if r.enabled and r.scope == "filename"]
+    if index is None and text.strip() and any(r.kind == "keyword" for r in text_rules):
+        index = FuzzyIndex(text)
+
+    text_total = 0.0
+    strong_hits = 0.0
+    reasons: list[str] = []
+    ocr_cleaned: str | None = None
+    has_mrz: bool | None = None
+
+    for rule in text_rules:
+        res = evaluate_rule(rule, text, "", threshold, index)
+        if res.error:
+            continue
+        mult = 0.5 if rule.level == "optional" else 1.0
+        if rule.kind != "keyword":
+            if res.hit:
+                text_total += rule.weight * mult
+                strong_hits += rule.weight
+                reasons.append(rule.display_name())
+            elif rule.level == "required":
+                return ScoreDetail()
+            continue
+
+        parsed = parse_keywords(rule.pattern)
+        by_canon = {canon: variants for canon, variants in parsed}
+        matched_exact: list[str] = []
+        for canon in res.values:
+            variants = by_canon.get(canon, [canon])
+            if rule.match == "contains" and not rule.compact:
+                if not _short_contains_hit(variants, text, rule.ignore_case):
+                    # only accept if fuzzy rule explicitly matched a >=5 char variant
+                    if not (rule.fuzzy and index is not None and any(len(v.strip()) >= 5 and index.find(v, (rule.fuzzy_level / 100) if rule.fuzzy_level else threshold) for v in variants)):
+                        continue
+            matched_exact.append(canon)
+
+        matched_ocr: list[str] = []
+        if rule.level != "required" and not rule.compact and text.strip():
+            matched_lower = {c.lower() for c in matched_exact}
+            for canon, variants in parsed:
+                if canon.lower() in matched_lower:
+                    continue
+                long_vars = [v for v in variants if len(v.strip()) >= 5]
+                if not long_vars:
+                    continue
+                if ocr_cleaned is None:
+                    ocr_cleaned = _ocr_clean_letters(text)
+                cleaned_rule = Rule(
+                    label=rule.label, kind="keyword", pattern=", ".join(long_vars),
+                    enabled=True, level=rule.level, weight=rule.weight,
+                    ignore_case=rule.ignore_case, match=rule.match, fuzzy=False,
+                    compact=False, scope="text", multiple=True,
+                )
+                if evaluate_rule(cleaned_rule, ocr_cleaned, "", threshold).hit:
+                    matched_ocr.append(canon)
+                    continue
+                if index is not None and any(index.find(v, max(threshold, 0.85)) for v in long_vars):
+                    matched_ocr.append(canon)
+
+        if rule.level == "required" and not matched_exact:
+            return ScoreDetail()
+
+        for canon in matched_exact:
+            factor = 1.0
+            if dtype.id == "passport" and canon.lower() == "passport":
+                if has_mrz is None:
+                    has_mrz = bool(parse_mrz(text))
+                if not has_mrz and _PASSPORT_REF_RE.search(text):
+                    stripped = _PASSPORT_REF_RE.sub(" ", text)
+                    if not _PASSPORT_WORD_RE.search(stripped):
+                        factor = 0.35
+            text_total += rule.weight * mult * factor
+            reasons.append(canon)
+        for canon in matched_ocr:
+            text_total += 0.75 * rule.weight * mult
+            reasons.append(f"{canon} (OCR)")
+
+    sc = min(1.0, text_total / max(0.01, dtype.min_signals)) if text_rules else 0.0
+    raw = text_total
+    text_hits = text_total
+
+    name_hit_any = False
     for rule in name_rules:
         res = evaluate_rule(rule, "", filename, threshold)
         if res.hit:
-            sc += rule.weight * (0.5 if rule.level == "optional" else 1.0)
+            name_hit_any = True
+            delta = rule.weight * (0.5 if rule.level == "optional" else 1.0)
+            sc += delta
+            raw += delta
+            reasons.append(f"filename: {', '.join(res.values[:2])}")
         elif rule.level == "required":
-            return 0.0
-    if dtype.low_text_bonus and info.kind == "image" and len(info.text.strip()) < 80:
-        sc += 0.5
-    return min(1.0, sc)
+            return ScoreDetail()
+
+    # Built-in domain structural signals (applied when required gates passed)
+    folded = arabic_fold(fold_accents(text)) if text else ""
+    if dtype.id == "passport" and text.strip():
+        mz = parse_mrz(text)
+        if mz and mz["has_line2"] and mz["ok"]:
+            strong_hits += 3.0
+            raw += 3.0
+            text_hits += 3.0
+            sc += 0.95
+            reasons.append("valid MRZ")
+        elif mz and mz["has_line2"]:
+            strong_hits += 2.0
+            raw += 2.0
+            text_hits += 2.0
+            sc += 0.75
+            reasons.append("MRZ detected")
+        elif mz:
+            strong_hits += 1.2
+            raw += 1.5
+            text_hits += 1.5
+            sc += 0.55
+            reasons.append("MRZ line 1")
+        extra_hits = len({m.group(0).lower() for m in _PASSPORT_EXTRA_RE.finditer(folded)})
+        if extra_hits and (text_hits > 0 or name_hit_any):
+            raw += 0.35 * extra_hits
+            text_hits += 0.35 * extra_hits
+            sc += 0.15 * min(2, extra_hits)
+            reasons.append("passport fields")
+        if not mz and info.pages >= 4 and not name_hit_any:
+            sc *= 0.6
+            raw *= 0.6
+
+    elif dtype.id == "bank" and text.strip():
+        line_compact = "\n".join(re.sub(r"[ \t]+", "", ln) for ln in text.upper().splitlines())
+        iban_hit = any(sum(c.isdigit() for c in m.group(0)[4:]) >= 4 for m in _IBAN_COMPACT_RE.finditer(line_compact))
+        if iban_hit:
+            strong_hits += 2.0
+            raw += 2.0
+            text_hits += 2.0
+            sc += 0.55
+            reasons.append("IBAN pattern")
+        if _BANK_ACCT_RE.search(text):
+            strong_hits += 1.0
+            raw += 1.0
+            text_hits += 1.0
+            sc += 0.35
+            reasons.append("account no.")
+        for label, rx in _BANK_GROUPS:
+            if rx.search(folded):
+                strong_hits += 0.5
+                raw += 0.8
+                text_hits += 0.8
+                sc += 0.25
+                reasons.append(label)
+
+    elif dtype.id == "medical" and text.strip():
+        for label, rx in _MEDICAL_GROUPS:
+            if rx.search(folded):
+                strong_hits += 1.0
+                raw += 1.2
+                text_hits += 1.2
+                sc += 0.40
+                reasons.append(label)
+
+    real_words, real_chars = text_stats(text)
+    if dtype.low_text_bonus and info.kind == "image":
+        if real_words <= 10 and real_chars < 60:
+            sc += 0.50
+            raw += 0.50
+            reasons.append("photo (low text)")
+            if info.w > 0 and info.h > 0:
+                ratio = info.w / info.h
+                if 0.5 <= ratio <= 1.15:
+                    sc += 0.10
+                    raw += 0.20
+                elif ratio > 2.2 or (info.h / info.w) > 2.5:
+                    sc -= 0.15
+                    raw -= 0.15
+            faces = _detect_photo_face(info)
+            if faces == 1:
+                sc += 0.25
+                raw += 1.0
+                strong_hits += 1.5
+                reasons.append("face detected")
+        elif text_hits == 0 and (real_words >= 20 or real_chars >= 120):
+            sc *= 0.25
+            raw *= 0.25
+
+    dedup_reasons: list[str] = []
+    seen_r: set[str] = set()
+    ordered_reasons = [r for r in reasons if not r.endswith(" (OCR)")] + [r for r in reasons if r.endswith(" (OCR)")]
+    for r in ordered_reasons:
+        rl = r.lower()
+        if rl not in seen_r:
+            seen_r.add(rl)
+            dedup_reasons.append(r)
+        if len(dedup_reasons) >= 5:
+            break
+    return ScoreDetail(max(0.0, min(1.0, sc)), raw, text_hits, strong_hits, dedup_reasons)
+
+
+def score_doctype(dtype: DocType, info: DocInfo, filename: str = "", threshold: float = 0.8,
+                  index: FuzzyIndex | None = None) -> float:
+    """0..1 confidence that `info` is a `dtype` document."""
+    return explain_doctype(dtype, info, filename, threshold, index).score
 
 
 # --------------------------------------------------------------------------- checks
@@ -428,11 +715,11 @@ def _kw(label, words, **kw) -> Rule:
 def default_doctypes() -> list[dict]:
     types = [
         DocType("passport", "Passport copy (scanner, full page)", signals=[
-            _kw("Passport words", "passport, passeport, date of birth, nationality, surname, given names"),
-            Rule("MRZ start", "regex", r"P<[A-Z]{3}", level="recommended", ignore_case=False, compact=True),
+            _kw("Passport words", "passport, passeport, date of birth, date of expiry, date of issue, nationality, surname, given names, جواز سفر"),
+            Rule("MRZ start", "regex", r"P[A-Z<][A-Z]{3}", level="recommended", ignore_case=False, compact=True),
             Rule("MRZ filler", "regex", r"[A-Z0-9<]{20,}<<", level="recommended", ignore_case=False, compact=True),
             Rule("File name hints", "keyword", "passport, pp", scope="filename", match="prefix", weight=0.4),
-        ], min_signals=2, checks=[
+        ], min_signals=2, ai_hint="Passport bio/identity page scan with MRZ lines, passport number, date of birth, and nationality", checks=[
             Check("Surname is not empty", "surname_filled"),
             Check("Surname present in passport", "passport_surname"),
             Check("Surname matches cover form", "surname_matches"),
@@ -444,15 +731,18 @@ def default_doctypes() -> list[dict]:
         ]),
         DocType("photo", "Half-length photo", kinds=["image"], min_score=0.3, low_text_bonus=True, signals=[
             Rule("File name hints", "keyword", "photo, half, portrait, selfie, pic, img", scope="filename",
-                 match="prefix", weight=0.4)], checks=[
+                 match="prefix", weight=0.4)],
+            ai_hint="Portrait / ID / half-length photograph of a person with almost no text", checks=[
             Check("Portrait orientation", "portrait", level="recommended"),
             Check("Face detected", "face", level="recommended"),
             Check("Min. resolution", "min_res", "600", "recommended"),
         ]),
         DocType("bank", "Bank account letter", signals=[
-            _kw("Bank words", "iban, swift, account number, bank, confidential, account number and iban confirmation"),
+            _kw("Bank words", "iban, swift, bic, account number, account holder, branch, bank, confidential, account number and iban confirmation"),
+            Rule("IBAN pattern", "regex", r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", level="recommended", compact=True),
+            Rule("Account number label", "regex", r"\b(?:a/c|acct\.?|account)\s*(?:no\.?|num(?:ber)?|#)\b", level="recommended"),
             Rule("File name hints", "keyword", "bank, iban, account", scope="filename", match="prefix", weight=0.4),
-        ], min_signals=3, checks=[
+        ], min_signals=3, ai_hint="Letter or confirmation from a bank showing account number, IBAN, SWIFT/BIC, or branch details", checks=[
             Check("Subject: Account number and IBAN confirmation", "regex", r"account\s*number\s*and\s*iban\s*confirmation"),
             Check("IBAN present", "regex", r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", compact=True),
             Check("Swift / BIC present", "regex", r"swift|bic"),
@@ -468,10 +758,10 @@ def default_doctypes() -> list[dict]:
             Check("Official bank/branch stamp", "manual"),
         ]),
         DocType("medical", "Medical report (IGRA, HIV, HCV, HBsAg)", signals=[
-            _kw("Medical words", "igra, hiv, hcv, hbsag, medical report, laboratory"),
+            _kw("Medical words", "igra, hiv, hcv, hbsag, hepatitis b, hepatitis c, quantiferon, qft, t-spot, medical report, laboratory, clinic, hospital, non-reactive, medically fit"),
             Rule("File name hints", "keyword", "medical, lab, report, health", scope="filename", match="prefix",
                  weight=0.4),
-        ], min_signals=2, checks=[
+        ], min_signals=2, ai_hint="Medical fitness / laboratory report with tests such as IGRA, QuantiFERON, HIV, HCV, Hepatitis B/C, or HBsAg", checks=[
             Check("IGRA result", "regex", r"igra|interferon|quantiferon|qft|t[- ]?spot"),
             Check("HIV result", "regex", r"\bhiv\b"),
             Check("HCV result", "regex", r"\bhcv\b|hepatitis\s*c"),

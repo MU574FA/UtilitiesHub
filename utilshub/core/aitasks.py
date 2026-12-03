@@ -92,7 +92,10 @@ def classify_document(cfg: LlmConfig, text: str, types: list[tuple[str, str, str
                                                "confidence": {"type": "number"}, "reason": {"type": "string"}},
               "required": ["type", "confidence"]}
     prompt = (f"Which kind of document is this? Choose exactly one id from the list, or 'none' if it matches no entry.\n"
-              f"{_types_block(types)}\n\nThe file has {pages} page(s)."
+              f"{_types_block(types)}\n\nThe file has {pages} page(s). "
+              "Judge by the document's primary purpose rather than secondary header fields "
+              "(for example, a medical report or bank letter that merely lists a passport number, nationality, "
+              "or date of birth is NOT a passport)."
               + ("" if text.strip() else " No text could be read from it; judge by the picture.")
               + " Return JSON: {\"type\": \"<id or none>\", \"confidence\": <0 to 1>, \"reason\": \"<short>\"}.\n\n"
               + _doc(text, cfg, filename))

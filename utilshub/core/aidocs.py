@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -24,6 +25,8 @@ from typing import Any, Callable
 
 from . import aimode, aitasks
 from .aimode import AI, RULES, AiPending
+from .doctypes import ScoreDetail, explain_doctype, text_stats
+from .fuzzy import FuzzyIndex
 from .llm import LlmConfig, LlmError
 
 log = logging.getLogger(__name__)
@@ -183,25 +186,76 @@ class Recognition:
     error: str = ""
 
 
-def rules_recognise(types, info, filename: str, threshold: float, taken=frozenset()) -> tuple[str, float]:
-    """The classic recognition: the best-scoring enabled type (this is what DocPacker always did)."""
-    from .doctypes import score_doctype
-    best, best_score = UNASSIGNED, 0.0
+def rules_recognise_detail(types, info, filename: str, threshold: float,
+                           taken=frozenset()) -> tuple[str, float, str]:
+    """Recognise `info` using rule + domain scoring, preferring untaken types and breaking ties cleanly."""
+    text = getattr(info, "text", "") or ""
+    index = FuzzyIndex(text) if text.strip() else None
+    best_id, best_detail, best_rank = UNASSIGNED, ScoreDetail(), (-1.0, -1.0, -1.0, -1.0)
     for t in types:
         if not t.enabled:
             continue
-        s = score_doctype(t, info, filename, threshold)
-        if s >= t.min_score and s > best_score + (0 if t.id not in taken else -0.05):
-            best, best_score = t.id, s
-    return best, best_score
+        detail = explain_doctype(t, info, filename, threshold, index)
+        if detail.score < t.min_score:
+            continue
+        rank = (
+            round(detail.score - (0.12 if t.id in taken else 0.0), 6),
+            round(detail.strong_hits, 4),
+            round(detail.raw, 4),
+            round(detail.text_hits, 4),
+        )
+        if rank > best_rank:
+            best_id, best_detail, best_rank = t.id, detail, rank
+    reason = ", ".join(best_detail.reasons[:4]) if best_id else ""
+    return best_id, best_detail.score, reason
+
+
+def rules_recognise(types, info, filename: str, threshold: float, taken=frozenset()) -> tuple[str, float]:
+    """The classic recognition: the best-scoring enabled type."""
+    tid, score, _why = rules_recognise_detail(types, info, filename, threshold, taken)
+    return tid, score
+
+
+def batch_order(types, items: list[tuple[Any, Any, str]], threshold: float) -> list[Any]:
+    """Order item keys so the most unambiguous documents claim their types first."""
+    scored: list[tuple[tuple[float, float, float], int, Any]] = []
+    enabled = [t for t in types if t.enabled]
+    for pos, (key, info, filename) in enumerate(items):
+        text = getattr(info, "text", "") or ""
+        index = FuzzyIndex(text) if text.strip() else None
+        cands: list[tuple[float, float]] = []
+        for t in enabled:
+            d = explain_doctype(t, info, filename, threshold, index)
+            if d.score >= t.min_score:
+                cands.append((d.score, d.strong_hits))
+        cands.sort(reverse=True)
+        top_s, top_strong = cands[0] if cands else (0.0, 0.0)
+        second_s = cands[1][0] if len(cands) > 1 else 0.0
+        scored.append(((round(top_s - second_s, 6), round(top_strong, 4), round(top_s, 4)), -pos, key))
+    scored.sort(reverse=True)
+    return [k for _r, _p, k in scored]
+
+
+def _type_hint(t) -> str:
+    hint = (getattr(t, "ai_hint", "") or t.note or "").strip()
+    if hint:
+        return hint
+    words: list[str] = []
+    for sig in getattr(t, "signals", ()) or ():
+        if getattr(sig, "enabled", True) and getattr(sig, "scope", "text") == "text" and getattr(sig, "kind", "") == "keyword":
+            for part in re.split(r"[,;\n]+", getattr(sig, "pattern", "") or ""):
+                w = part.split("=")[0].strip()
+                if w and w not in words:
+                    words.append(w)
+    return ("keywords: " + ", ".join(words))[:120] if words else ""
 
 
 def _catalog(types) -> list[tuple[str, str, str]]:
-    return [(t.id, t.name, (getattr(t, "ai_hint", "") or t.note or "").strip()) for t in types]
+    return [(t.id, t.name, _type_hint(t)) for t in types]
 
 
 def _types_sig(types) -> str:
-    return _digest(*[(t.id, t.name, getattr(t, "ai_hint", ""), t.note) for t in types])
+    return _digest(*_catalog(types))
 
 
 def recognise(types, info, filename: str, threshold: float, ai: AiContext | None, taken=frozenset(),
@@ -210,19 +264,19 @@ def recognise(types, info, filename: str, threshold: float, ai: AiContext | None
     mode = ai.mode("doctype") if ai else RULES
 
     def rules():
-        b, s = rules_recognise(types, info, filename, threshold, taken)
-        return b, s, ""
+        return rules_recognise_detail(types, info, filename, threshold, taken)
 
     if mode == RULES or ai is None:
-        b, s, _ = rules()
-        return Recognition(b, s, RULES if b else "")
+        b, s, why = rules()
+        return Recognition(b, s, RULES if b else "", why)
     cands = [t for t in types if t.enabled and getattr(t, "use_ai", True) and (not t.kinds or info.kind in t.kinds)]
 
     def ask():
         if not cands:
             return UNASSIGNED, 0.0, ""
         text = info.text or ""
-        use_pic = not text.strip() and bool(ai.llm and ai.llm.model_for("vision", True))
+        _words, real_chars = text_stats(text)
+        use_pic = real_chars < 40 and bool(ai.llm and ai.llm.model_for("vision", True))
         key = ("doc", _digest(info.path, info.hash, len(text), _digest(text), filename, info.pages, _types_sig(cands),
                               ai.llm.fingerprint("classify"), ai.llm.fingerprint("vision", True) if use_pic else "",
                               ai.min_confidence))
@@ -243,34 +297,23 @@ def recognise(types, info, filename: str, threshold: float, ai: AiContext | None
     if not tid and mode == AI:                                # types that opted out of AI are always recognised by rules
         own = [t for t in types if not getattr(t, "use_ai", True)]
         if own:
-            tid, score = rules_recognise(own, info, filename, threshold, taken)
+            tid, score, why = rules_recognise_detail(own, info, filename, threshold, taken)
             if tid:
-                return Recognition(tid, score, RULES)
+                return Recognition(tid, score, RULES, why)
     return Recognition(tid, score, out.source if tid else "", reason, out.conflict[0] if out.conflict else "",
                        out.pending and not tid, out.error)
 
 
 def page_labels(types, info, threshold: float, ai: AiContext | None, blocking: bool | None = None) -> list[str]:
     """Type id (or '' = unknown) for every page of a file - the basis for splitting one scan into documents."""
-    from .doctypes import score_doctype
-
     def page_part(i: int):
         from dataclasses import replace
         texts = [info.page_texts[i]]
         return replace(info, text=texts[0], pages=1, page_texts=texts, page_meta=[], page_rot=[], hash="")
 
     def rules() -> list[str]:
-        labels = []
-        for i in range(len(info.page_texts)):
-            one = page_part(i)
-            best, best_score = UNASSIGNED, 0.0
-            for t in types:
-                if t.enabled:
-                    s = score_doctype(t, one, "", threshold)
-                    if s >= t.min_score and s > best_score:
-                        best, best_score = t.id, s
-            labels.append(best)
-        return labels
+        return [rules_recognise_detail(types, page_part(i), "", threshold)[0]
+                for i in range(len(info.page_texts))]
 
     mode = ai.mode("doctype") if ai else RULES
     if mode == RULES or ai is None:

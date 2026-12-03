@@ -29,8 +29,8 @@ from .ui.widgets import Toast, confirm, info, tip
 _log = __import__("logging").getLogger(__name__)
 
 # Hubs (cleanup, extract, match, automation) hold the smaller tools as tabs; see tools/hub.py.
-TOOL_MODULES = ["home", "visa_tracker", "cv_sorter", "docpacker", "file_picker", "cleanup", "pdf_desk", "extract", "match",
-                "automation"]
+TOOL_MODULES = ["home", "visa_tracker", "cv_sorter", "docpacker", "candidate_lookup", "file_picker", "cleanup",
+                "pdf_desk", "extract", "match", "automation"]
 
 STATE_OPTS = [
     Opt("window.geometry", "", "Window geometry", "str"),

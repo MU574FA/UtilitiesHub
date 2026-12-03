@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Callable
 
 from .fuzzy import FuzzyIndex
-from .textutil import normalise, unique
+from .textutil import arabic_fold, fold_accents, normalise, unique
 
 LEVELS = ("required", "recommended", "optional")
 LEVEL_LABELS = {"required": "Required", "recommended": "Recommended", "optional": "Optional"}
@@ -179,13 +179,23 @@ def _flags(rule: Rule) -> int:
     return re.I if rule.ignore_case else 0
 
 
+def _normalise_filename(filename: str) -> str:
+    stem = Path(filename).stem.replace("_", " ")
+    stem = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", stem)
+    stem = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ", stem)
+    return normalise(arabic_fold(fold_accents(stem)))
+
+
 def _keyword_regex(word: str, rule: Rule) -> re.Pattern:
-    esc = re.escape(word)
     if rule.compact:
         esc = r"\s*".join(re.escape(c) for c in word if not c.isspace())
         return re.compile(esc, _flags(rule))
+    parts = word.split()
+    esc = r"\s+".join(re.escape(p) for p in parts) if len(parts) > 1 else re.escape(word)
     if rule.match == "word":
-        esc = rf"(?<!\w){esc}(?!\w)" if word[:1].isalnum() or word[:1] == "_" else esc
+        pre = r"(?<!\w)" if (word[:1].isalnum() or word[:1] == "_") else ""
+        post = r"(?!\w)" if (word[-1:].isalnum() or word[-1:] == "_") else ""
+        esc = f"{pre}{esc}{post}"
     elif rule.match == "prefix":
         esc = rf"(?<!\w){esc}"
     return re.compile(esc, _flags(rule))
@@ -195,7 +205,7 @@ def evaluate_rule(rule: Rule, text: str, filename: str = "", threshold: float = 
                   index: FuzzyIndex | None = None) -> RuleResult:
     """Run one rule. Never raises (a broken rule reports `error`)."""
     if rule.scope == "filename":
-        haystack = normalise(Path(filename).stem) if filename else ""
+        haystack = _normalise_filename(filename) if filename else ""
     else:
         haystack = text
     err = rule.error()
@@ -208,6 +218,8 @@ def evaluate_rule(rule: Rule, text: str, filename: str = "", threshold: float = 
     spans: list[tuple[int, int]] = []
     try:
         if rule.kind == "keyword":
+            folded_haystack: str | None = None
+            has_non_ascii_text = any(ord(c) > 127 for c in haystack)
             for canon, variants in parse_keywords(rule.pattern):
                 for variant in variants:
                     m = _keyword_regex(variant, rule).search(haystack)
@@ -215,6 +227,13 @@ def evaluate_rule(rule: Rule, text: str, filename: str = "", threshold: float = 
                         values.append(canon)
                         spans.append(m.span())
                         break
+                    if not rule.compact and (has_non_ascii_text or any(ord(c) > 127 for c in variant)):
+                        if folded_haystack is None:
+                            folded_haystack = arabic_fold(fold_accents(haystack))
+                        fv = arabic_fold(fold_accents(variant))
+                        if fv and _keyword_regex(fv, rule).search(folded_haystack):
+                            values.append(canon)
+                            break
                 else:
                     if rule.fuzzy and rule.scope == "text":
                         index = index or FuzzyIndex(haystack)
