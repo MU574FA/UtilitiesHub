@@ -367,7 +367,7 @@ class DocPacker(Tool):
         self.custom_vars = {}
         cells: list[tuple[str, tk.StringVar, str, str]] = [        # label, variable, autocomplete id, tooltip
             ("Full name", self.name_var, "docpacker.name", "Placeholder: {name}"),
-            ("Joining date (YYYY-MM-DD)", self.join_var, "",
+            ("Joining date (DD-Mon-YYYY)", self.join_var, "",
              "Placeholder: {joining} • Paste any copied text or message with dates to auto-detect and pick from the dropdown (Ctrl+Space)"),
             ("Phone", self.phone_var, "docpacker.phone", "Placeholder: {phone}")]
         keys = custom_keys(self._custom_labels())
