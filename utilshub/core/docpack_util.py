@@ -1,11 +1,13 @@
 """DocPacker helpers without any Tk: custom field keys, per-part page info, PDF compression, cover page drawing."""
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 from dataclasses import replace
 
 from . import arabic
+from .dates import extract_date_candidates, parse_any_date
 from .pdfops import COMPRESSION_LEVELS, fitz
 from .readers import DocInfo
 from .templates import render, render_line
@@ -30,6 +32,27 @@ def page_info(info: DocInfo, pages: list[int]) -> DocInfo:
     texts = pick(info.page_texts)
     return replace(info, text="\n".join(texts) if info.page_texts else info.text, pages=len(pages), page_texts=texts,
                    page_meta=pick(info.page_meta), page_rot=pick(info.page_rot), hash="")
+
+
+def visa_remaining_days(joining: str | dt.date | None, visa_days: int = 90,
+                        today: dt.date | None = None) -> tuple[int | None, int | None]:
+    """Return `(remaining_visa_days, days_until_joining)` from `today` to `joining`, or `(None, None)`."""
+    today = today or dt.date.today()
+    total_visa = max(1, int(visa_days or 90))
+    if isinstance(joining, dt.datetime):
+        join_date = joining.date()
+    elif isinstance(joining, dt.date):
+        join_date = joining
+    else:
+        raw = str(joining or "").strip()
+        join_date = parse_any_date(raw)
+        if join_date is None and raw:
+            cands = extract_date_candidates(raw, today=today, visa_days=total_visa)
+            join_date = cands[0].date if cands else None
+    if join_date is None:
+        return None, None
+    days_until_joining = (join_date - today).days
+    return total_visa - days_until_joining, days_until_joining
 
 
 def compress_at_least(path: str, level: int, target_bytes: int = 0) -> int:

@@ -12,7 +12,9 @@ from ..core.aidocs import AiContext, detect_groups  # noqa: F401  (detect_groups
 from ..core.aitasks import FieldAsk
 from ..core.candidate_lookup import find_candidate
 from ..core.sheets import SheetError
-from ..core.docpack_util import compress_at_least, custom_keys, draw_cover, page_info  # noqa: F401  (re-exported)
+from ..core.docpack_util import (  # noqa: F401  (re-exported)
+    compress_at_least, custom_keys, draw_cover, page_info, visa_remaining_days,
+)
 from ..core.dates import parse_any_date
 from ..core.doctypes import CheckContext, DocType, default_doctypes, run_check
 from ..core.fileops import resolve_target
@@ -25,6 +27,7 @@ from ..core.templates import render, render_folder, tidy_filename
 from ..core.textutil import format_page_ranges, parse_page_ranges
 from ..core.textutil import slugify
 from ..ui.autocomplete import attach as autocomplete
+from ..ui.date_fetch import DateFetchDropdown
 from ..ui.thumbs import ThumbGrid, ThumbItem
 from ..ui.viewer import PageViewer
 from ..ui.whatsapp_import import WhatsAppImport
@@ -103,6 +106,9 @@ class DocPacker(Tool):
                 section="Documents & checks"),
             Opt("docpacker.date_checks", True, "Run date based checks (age of letters, passport validity)", "bool",
                 section="Documents & checks"),
+            Opt("docpacker.visa_days", 90, "Visa duration (days)", "int", min=1, max=3650,
+                section="Documents & checks",
+                help="Total visa days used to calculate remaining visa days between today and the expected joining date (default 90)."),
             Opt("docpacker.info_sheet", "", "Candidates sheet (.xlsx / .csv)", "file", section="Candidate info",
                 filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
                 help="The 👤 Candidate info button looks the name up in this sheet and shows the row in a pop-up."),
@@ -117,7 +123,7 @@ class DocPacker(Tool):
             Opt("docpacker.output_subfolder", "", "Sub-folder for each package", "str", section="Package",
                 help="Created inside the folder above. Any field, e.g. {surname} or {year}/{name}. Empty = none."),
             Opt("docpacker.output_name", "{name} - package", "Package file name", "str", section="Package",
-                help="{name} {surname} {joining} {phone} {date} and your custom fields, e.g. {name} - {passport_no}"),
+                help="{name} {surname} {joining} {visa_remaining} {phone} {date} and your custom fields, e.g. {name} - {passport_no}"),
             Opt("docpacker.parts_folder", "", "Also save every document as its own PDF in folder", "str", section="Package",
                 help="Relative to the folder above, e.g. {name}/documents. Empty = only the one package."),
             Opt("docpacker.parts_name", "{doctype}", "Name of those separate files", "str", section="Package",
@@ -143,7 +149,7 @@ class DocPacker(Tool):
                      "recognised on its own and neighbouring pages of one type become one document."),
             Opt("docpacker.cover", True, "Add a cover page", "bool", section="Cover page"),
             Opt("docpacker.cover_title", "Document package - {name}", "Title", "str", section="Cover page",
-                help="{name} {surname} {joining} {phone} {date} {count} (documents) and your custom fields. Arabic is fine."),
+                help="{name} {surname} {joining} {visa_remaining} {phone} {date} {count} (documents) and your custom fields. Arabic is fine."),
             Opt("docpacker.cover_lines", ["{date}"], "Lines under the title (one per line)", "list", section="Cover page",
                 help="e.g. Passport no: {passport_no} • A line whose fields are all empty is left out."),
             Opt("docpacker.cover_checklist", True, "Show the checklist of documents", "bool", section="Cover page"),
@@ -168,6 +174,7 @@ class DocPacker(Tool):
         self._load_types()
         self.settings.subscribe("docpacker.doctypes", lambda k, v: self._types_changed())
         self.name_var, self.join_var = tk.StringVar(), tk.StringVar()
+        self.visa_rem_var = tk.StringVar(value="Visa: —")
         self.phone_var = tk.StringVar()
         self.wa_note_var = tk.StringVar(value="")
         self.wa_filled: dict[str, str] = {}                     # box key -> value taken from WhatsApp (until you edit it)
@@ -213,7 +220,9 @@ class DocPacker(Tool):
         self.custom_host = ttk.LabelFrame(parent, text="Candidate", padding=(8, 3, 8, 4))
         self.custom_host.pack(fill="x", pady=(4, 0))
         self._build_custom()
+        self._refresh_visa_remaining()
         self.settings.subscribe("docpacker.custom_fields", lambda k, v: self._build_custom())
+        self.settings.subscribe("docpacker.visa_days", lambda k, v: self._refresh_visa_remaining())
         for var in (self.name_var, self.join_var):
             var.trace_add("write", lambda *_: self._ctx_changed())
 
@@ -336,6 +345,7 @@ class DocPacker(Tool):
         if self.checks.winfo_exists():
             for tag, col in (("fail", "err"), ("warn", "warn"), ("ok", "ok")):
                 self.checks.tag_configure(tag, foreground=self.app.theme.p[col])
+        self._refresh_visa_remaining()
 
     # ------------------------------------------------------------------ custom fields
     def _custom_labels(self) -> list[str]:
@@ -349,12 +359,16 @@ class DocPacker(Tool):
         if not hasattr(self, "custom_host") or not self.custom_host.winfo_exists():
             return
         old = {k: v.get() for k, v in self.custom_vars.items()}
+        if hasattr(self, "_join_fetch") and self._join_fetch is not None:
+            self._join_fetch.hide(destroy=True)
+            self._join_fetch = None
         for w in self.custom_host.winfo_children():
             w.destroy()
         self.custom_vars = {}
         cells: list[tuple[str, tk.StringVar, str, str]] = [        # label, variable, autocomplete id, tooltip
             ("Full name", self.name_var, "docpacker.name", "Placeholder: {name}"),
-            ("Joining date (YYYY-MM-DD)", self.join_var, "", "Placeholder: {joining}"),
+            ("Joining date (YYYY-MM-DD)", self.join_var, "",
+             "Placeholder: {joining} • Paste any copied text or message with dates to auto-detect and pick from the dropdown (Ctrl+Space)"),
             ("Phone", self.phone_var, "docpacker.phone", "Placeholder: {phone}")]
         keys = custom_keys(self._custom_labels())
         for label, key in keys.items():
@@ -369,12 +383,27 @@ class DocPacker(Tool):
             r, c = divmod(n, cols)
             cell = ttk.Frame(self.custom_host)
             cell.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=(0, 4))
-            ttk.Label(cell, text=label, style="Muted.TLabel").pack(anchor="w")
+            if var is self.join_var:
+                hdr = ttk.Frame(cell)
+                hdr.pack(fill="x")
+                ttk.Label(hdr, text=label, style="Muted.TLabel").pack(side="left")
+                self._visa_rem_lbl = ttk.Label(hdr, textvariable=self.visa_rem_var, style="Muted.TLabel")
+                self._visa_rem_lbl.pack(side="right")
+                Tooltip(self._visa_rem_lbl,
+                        "Remaining visa days = Visa duration (Settings > Doc Packer) − days from today to expected joining date. Placeholder: {visa_remaining}")
+            else:
+                ttk.Label(cell, text=label, style="Muted.TLabel").pack(anchor="w")
             e = ttk.Entry(cell, textvariable=var)
             e.pack(fill="x")
+            if var is self.join_var:
+                self._join_fetch = DateFetchDropdown(
+                    self.app, e, self.join_var,
+                    get_visa_days=lambda: max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90)),
+                )
             if ac_id:
                 autocomplete(e, ac_id)
             Tooltip(e, tip)
+        self._refresh_visa_remaining()
         if not getattr(self, "_phone_traced", False):
             self._phone_traced = True
             self.phone_var.trace_add("write", lambda *_: self._wa_prune())
@@ -383,12 +412,41 @@ class DocPacker(Tool):
             ttk.Button(self.custom_host, text="Fields…", style="Tiny.TButton",
                        command=lambda: self.app.open_settings(self.id)).grid(row=rows, column=cols - 1, sticky="e")
 
+    def visa_remaining(self, today: dt.date | None = None) -> tuple[int | None, int | None]:
+        """Return `(remaining_visa_days, days_until_joining)` using `docpacker.visa_days` (default 90)."""
+        visa_days = max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90))
+        return visa_remaining_days(self.join_var.get(), visa_days, today=today)
+
+    def _refresh_visa_remaining(self) -> None:
+        if not hasattr(self, "visa_rem_var"):
+            return
+        raw = self.join_var.get().strip()
+        visa_days = max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90))
+        if not raw:
+            text, color_key = "Visa: —", "muted"
+        else:
+            rem, _gap = self.visa_remaining()
+            if rem is None:
+                text, color_key = "Invalid date", "warn"
+            elif rem < 0:
+                text, color_key = f"Visa: {rem}d (over {visa_days}d)", "err"
+            elif rem <= 14:
+                text, color_key = f"Visa: {rem}d left", "warn"
+            else:
+                text, color_key = f"Visa: {rem}d left", "ok"
+        self.visa_rem_var.set(text)
+        if hasattr(self, "_visa_rem_lbl") and self._visa_rem_lbl.winfo_exists():
+            self._visa_rem_lbl.configure(foreground=self.app.theme.p[color_key])
+
     def values(self) -> dict[str, str]:
         """Placeholder values for the cover, the file name and the folders."""
         name = self.name_var.get().strip()
+        visa_days = max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90))
+        rem, _gap = self.visa_remaining()
         out = {"name": name, "surname": name.split()[-1] if name else "",
                "joining": self.join_var.get().strip(), "phone": self.phone_var.get().strip(),
-               "date": dt.date.today().isoformat()}
+               "date": dt.date.today().isoformat(),
+               "visa_remaining": "" if rem is None else str(rem), "visa_days": str(visa_days)}
         for label, key in custom_keys(self._custom_labels()).items():
             var = self.custom_vars.get(label)
             out[key] = var.get().strip() if var else ""
@@ -446,6 +504,7 @@ class DocPacker(Tool):
             self._ai_ready()
 
     def _ctx_changed(self) -> None:
+        self._refresh_visa_remaining()
         self._ai_prune()
         self._wa_prune()
         if getattr(self, "_after", None):
@@ -1112,6 +1171,8 @@ class DocPacker(Tool):
         return True
 
     def _reset_fields(self) -> None:
+        if hasattr(self, "_join_fetch") and self._join_fetch is not None:
+            self._join_fetch.hide()
         for var in (self.name_var, self.join_var, self.phone_var, *self.custom_vars.values()):
             var.set("")
         self.ai_filled.clear()
@@ -1543,6 +1604,12 @@ class DocPacker(Tool):
     # ------------------------------------------------------------------ report
     def report_text(self) -> str:
         lines = [f"Package report - {self.name_var.get().strip() or 'unnamed'}  ({dt.date.today().isoformat()})", ""]
+        joining_str = self.join_var.get().strip()
+        if joining_str:
+            visa_days = max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90))
+            rem, _gap = self.visa_remaining()
+            if rem is not None:
+                lines.append(f"Expected joining date: {joining_str}  (Visa remaining: {rem} days of {visa_days})")
         for label in self._custom_labels():
             var = self.custom_vars.get(label)
             if var is not None and var.get().strip():
