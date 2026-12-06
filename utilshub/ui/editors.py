@@ -298,3 +298,9 @@ def links_editor(parent, app, value, on_change, height: int = 4):
 @editor("rules")
 def _rules(parent, app, value, on_change, height: int = 7):
     return rules_editor(parent, app, value, on_change, height=height)
+
+
+@editor("candidate_sheets")
+def candidate_sheets_editor(parent, app, value, on_change, height: int = 6):
+    from .candidate_sheets_ui import CandidateSheetsEditor
+    return CandidateSheetsEditor(parent, app, value, on_change, height=height)

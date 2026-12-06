@@ -12,11 +12,20 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from PIL import Image, ImageFilter, ImageOps
 
 from . import llm, ocr
+from .candidate_lookup import (
+    SheetSource,
+    _load_book_cached,
+    _load_tab_table,
+    _resolve_search_cols,
+    _resolve_sheets,
+    _row_fields,
+    parse_multi_values,
+)
 from .fuzzy import lev_ratio, name_score, prep_name
 from .sheets import SheetError, Table, cell_text, guess_name_column, load_book
 from .templates import base_values, render, tidy_filename
@@ -145,6 +154,9 @@ class CandidateMatch:
     matched_by: str                              # "en_name" | "ar_name" | "badge_no"
     fields: list[tuple[str, str]]                # (column heading, value)
     name_value: str = ""                         # Value from the sheet's name column
+    source_path: str = ""                        # Spreadsheet file path
+    sheet: str = ""                              # Worksheet / tab name
+    matched_column: str = ""                     # Column heading that matched
 
     @property
     def percent(self) -> int:
@@ -606,77 +618,175 @@ def search_badge_candidates(
     ar_name: str = "",
     badge_no: str = "",
     search_by: str = "en_name",
-    sheet: str = "",
-    search_column: str = "",
+    sheet: str | Sequence[str] = "",
+    search_column: str | Sequence[str] = "",
     header_row: int = 1,
     threshold: float = 0.55,
     limit: int = 10,
+    all_sheets: bool = False,
 ) -> list[CandidateMatch]:
-    """Find ALL similar candidate rows in an Excel/CSV sheet, ranked by similarity percentage.
+    """Find ALL similar candidate rows across one or more sheets and columns, ranked by similarity percentage.
 
     Accounts for multiple similar names with different percentages so the user can review and pick.
     """
-    table = _load_table(path, sheet, header_row)
-    if not table.headers:
+    book = _load_book_cached(path)
+    if not book.names:
         raise SheetError("The spreadsheet is empty.")
 
+    tabs = _resolve_sheets(book, sheet, all_sheets=all_sheets, strict=True)
+    multi_tab = len(tabs) > 1 or all_sheets
+    wanted_cols = parse_multi_values(search_column)
+    multi_col = len(wanted_cols) > 1
+    strict_cols = not (multi_tab or multi_col)
     mode = (search_by or "en_name").strip().lower()
-    name_col = _resolve_column(table, search_column if mode != "badge_no" else "", fallback_to_badge=False)
-    badge_col = _resolve_column(table, search_column if mode == "badge_no" else "", fallback_to_badge=True)
-    has_badge_col = bool(search_column.strip()) or any(_BADGE_NO_HDR.search(h) for h in table.headers)
 
     matches: list[CandidateMatch] = []
-    for row, excel_row in zip(table.rows, table.excel_rows):
-        name_val = cell_text(row[name_col]).strip() if name_col < len(row) else ""
-        badge_val = cell_text(row[badge_col]).strip() if (has_badge_col and badge_col < len(row)) else ""
+    for tab in tabs:
+        table = _load_tab_table(book, path, tab, header_row, multi_tab=multi_tab)
+        if not table.headers:
+            if multi_tab:
+                continue
+            raise SheetError("The spreadsheet is empty.")
+        if multi_col and not multi_tab and not any(
+            h.casefold() in {c.casefold() for c in wanted_cols}
+            for h in table.headers
+        ):
+            raise SheetError(
+                f"The spreadsheet has no column called '{wanted_cols[0]}'. Columns: {', '.join(table.headers)}"
+            )
 
-        best_score = 0.0
-        matched_val = name_val
-        matched_by = mode
+        if wanted_cols:
+            search_cols = _resolve_search_cols(table, wanted_cols, strict=strict_cols)
+        else:
+            search_cols = [_resolve_column(table, "", fallback_to_badge=(mode == "badge_no"))]
 
-        if mode == "en_name":
-            if en_name.strip() and name_val:
-                best_score = _name_similarity_score(en_name, name_val)
-                matched_val = name_val
-                matched_by = "en_name"
-        elif mode == "ar_name":
-            if ar_name.strip() and name_val:
-                best_score = _name_similarity_score(ar_name, name_val)
-                matched_val = name_val
-                matched_by = "ar_name"
-        elif mode == "badge_no":
-            target_val = badge_val if has_badge_col else name_val
-            if badge_no.strip() and target_val:
-                best_score = _badge_no_score(badge_no, target_val)
-                matched_val = target_val
-                matched_by = "badge_no"
-        else:  # auto: check badge_no exact/near, en_name, and ar_name — take highest
-            if badge_no.strip() and has_badge_col and badge_val:
-                s_id = _badge_no_score(badge_no, badge_val)
-                if s_id > best_score:
-                    best_score, matched_val, matched_by = s_id, badge_val, "badge_no"
-            if en_name.strip() and name_val:
-                s_en = _name_similarity_score(en_name, name_val)
-                if s_en > best_score:
-                    best_score, matched_val, matched_by = s_en, name_val, "en_name"
-            if ar_name.strip() and name_val:
-                s_ar = _name_similarity_score(ar_name, name_val)
-                if s_ar > best_score:
-                    best_score, matched_val, matched_by = s_ar, name_val, "ar_name"
+        guessed_name = guess_name_column(table.headers)
+        name_col = guessed_name if (not wanted_cols or guessed_name in search_cols) else search_cols[0]
+        badge_cols = [i for i, h in enumerate(table.headers) if _BADGE_NO_HDR.search(h)]
+        if wanted_cols and mode == "badge_no":
+            badge_search_cols = search_cols
+        elif wanted_cols:
+            badge_search_cols = list(dict.fromkeys([*badge_cols, *search_cols]))
+        else:
+            badge_search_cols = badge_cols or search_cols
 
-        if best_score >= threshold:
-            fields = [(h, cell_text(v).strip()) for h, v in zip(table.headers, row) if cell_text(v).strip()]
-            matches.append(CandidateMatch(
-                score=best_score,
-                row=excel_row,
-                matched_value=matched_val or name_val,
-                matched_by=matched_by,
-                fields=fields,
-                name_value=name_val,
-            ))
+        for row, excel_row in zip(table.rows, table.excel_rows):
+            name_val = cell_text(row[name_col]).strip() if name_col < len(row) else ""
+            best_score = 0.0
+            matched_val = name_val
+            matched_by = mode
+            matched_col = ""
 
-    matches.sort(key=lambda m: (-m.score, m.row))
+            if mode == "en_name":
+                if en_name.strip():
+                    for ci in search_cols:
+                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
+                        if not val:
+                            continue
+                        s = _name_similarity_score(en_name, val)
+                        if s > best_score:
+                            best_score, matched_val, matched_by, matched_col = s, val, "en_name", table.headers[ci]
+            elif mode == "ar_name":
+                if ar_name.strip():
+                    for ci in search_cols:
+                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
+                        if not val:
+                            continue
+                        s = _name_similarity_score(ar_name, val)
+                        if s > best_score:
+                            best_score, matched_val, matched_by, matched_col = s, val, "ar_name", table.headers[ci]
+            elif mode == "badge_no":
+                if badge_no.strip():
+                    for ci in badge_search_cols:
+                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
+                        if not val:
+                            continue
+                        s = _badge_no_score(badge_no, val)
+                        if s > best_score:
+                            best_score, matched_val, matched_by, matched_col = s, val, "badge_no", table.headers[ci]
+            else:  # auto: check badge_no exact/near, en_name, and ar_name — take highest
+                if badge_no.strip():
+                    for ci in badge_search_cols:
+                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
+                        if not val:
+                            continue
+                        s_id = _badge_no_score(badge_no, val)
+                        if s_id > best_score:
+                            best_score, matched_val, matched_by, matched_col = s_id, val, "badge_no", table.headers[ci]
+                if en_name.strip():
+                    for ci in search_cols:
+                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
+                        if not val:
+                            continue
+                        s_en = _name_similarity_score(en_name, val)
+                        if s_en > best_score:
+                            best_score, matched_val, matched_by, matched_col = s_en, val, "en_name", table.headers[ci]
+                if ar_name.strip():
+                    for ci in search_cols:
+                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
+                        if not val:
+                            continue
+                        s_ar = _name_similarity_score(ar_name, val)
+                        if s_ar > best_score:
+                            best_score, matched_val, matched_by, matched_col = s_ar, val, "ar_name", table.headers[ci]
+
+            if best_score >= threshold:
+                fields = _row_fields(table, row)
+                matches.append(CandidateMatch(
+                    score=best_score,
+                    row=excel_row,
+                    matched_value=matched_val or name_val,
+                    matched_by=matched_by,
+                    fields=fields,
+                    name_value=name_val or matched_val,
+                    source_path=str(path),
+                    sheet=table.sheet,
+                    matched_column=matched_col,
+                ))
+
+    matches.sort(key=lambda m: (-m.score, m.sheet.casefold(), m.row))
     return matches[:max(1, limit)]
+
+
+def search_badge_candidates_multi(
+    sources: Sequence[SheetSource],
+    *,
+    en_name: str = "",
+    ar_name: str = "",
+    badge_no: str = "",
+    search_by: str = "en_name",
+    threshold: float = 0.55,
+    limit: int = 10,
+) -> tuple[list[CandidateMatch], list[str]]:
+    """Search badge candidates across multiple `SheetSource`s. Returns `(matches, warnings)`."""
+    all_matches: list[CandidateMatch] = []
+    warnings: list[str] = []
+    for src in sources:
+        if not src.enabled or not src.path:
+            continue
+        if not src.exists:
+            warnings.append(f"Spreadsheet not found: {src.path}")
+            continue
+        try:
+            all_matches.extend(search_badge_candidates(
+                src.path,
+                en_name=en_name,
+                ar_name=ar_name,
+                badge_no=badge_no,
+                search_by=search_by,
+                sheet=src.sheets,
+                search_column=src.columns,
+                header_row=src.header_row,
+                threshold=threshold,
+                limit=limit,
+                all_sheets=src.all_sheets,
+            ))
+        except SheetError as exc:
+            warnings.append(f"{src.display_name}: {exc}")
+        except Exception as exc:
+            warnings.append(f"{src.display_name}: {exc}")
+    all_matches.sort(key=lambda m: (-m.score, m.source_path.casefold(), m.sheet.casefold(), m.row))
+    return all_matches[:max(1, limit)], warnings
 
 
 def has_ambiguous_matches(matches: list[CandidateMatch]) -> bool:

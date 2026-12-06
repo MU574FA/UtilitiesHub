@@ -8,6 +8,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 
 from ..core import candidate_profile as CP
+from ..core.candidate_lookup import resolve_tool_sheet_sources
 from ..core.settings import data_dir
 from ..core.schema import Opt
 from ..core.system import open_path, reveal
@@ -48,12 +49,16 @@ class CandidateLookup(Tool):
                 help="Overrides the automatic ID badge folder detected from Badge Extractor's output folder."),
             Opt(p + "output_folder", "", "Export bundle folder", "folder", section="Folders",
                 help="Default destination folder when clicking 'Export bundle…'."),
+            Opt(p + "info_sources", [], "Candidate info sheets (multi-file, multi-sheet, multi-column)",
+                "record", editor="candidate_sheets", section="Candidate sheet",
+                help="Add multiple Excel/CSV files and pick which sheets/tabs and lookup columns to search dynamically."),
             Opt(p + "info_sheet", "", "Candidates sheet (.xlsx / .csv, empty = auto from tools)",
                 "file", section="Candidate sheet",
                 filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
                 help="Overrides the automatic sheet detected from Doc Packer, Badge Extractor, CV Sorter, or Visa Tracker."),
-            Opt(p + "info_tab", "", "Tab name (empty = first tab)", "str", section="Candidate sheet"),
-            Opt(p + "info_name_column", "", "Name column heading (empty = find it automatically)", "str",
+            Opt(p + "info_tab", "", "Tab name(s) (comma-separated, * = all, empty = first tab)", "str",
+                section="Candidate sheet"),
+            Opt(p + "info_name_column", "", "Column heading(s) to search (comma-separated, empty = auto)", "str",
                 section="Candidate sheet"),
             Opt(p + "info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
                 section="Candidate sheet"),
@@ -115,7 +120,12 @@ class CandidateLookup(Tool):
         Tooltip(refresh_btn, "Clear caches and re-read sheet and folders (F5)")
 
         sources = self.resolved_sources()
-        has_any = any((sources.sheet.path, sources.cv_folder.path, sources.package_folder.path, sources.badge_folder.path))
+        has_any = any((
+            bool(sources.sheets),
+            bool(sources.cv_folder.path),
+            bool(sources.package_folder.path),
+            bool(sources.badge_folder.path),
+        ))
         self._paths_open = not has_any
         self.paths_btn = ttk.Button(
             bar,
@@ -158,14 +168,29 @@ class CandidateLookup(Tool):
             src_lbl = ttk.Label(self._paths_frame, text="", style="Muted.TLabel")
             src_lbl.grid(row=row_idx, column=2, sticky="w", padx=(0, 6), pady=2)
             self._source_labels[key] = src_lbl
+            def _clear_override(k: str = key) -> None:
+                self.put(k, "")
+                if k == "info_sheet":
+                    self.put("info_sources", [])
+                self._refresh_source_labels()
+
             auto_btn = ttk.Button(
                 self._paths_frame,
                 text="↺ Auto",
                 style="Tiny.TButton",
-                command=lambda k=key: self.put(k, ""),
+                command=_clear_override,
             )
             auto_btn.grid(row=row_idx, column=3, sticky="e", pady=2)
             Tooltip(auto_btn, "Clear override and use automatic path from the corresponding tool")
+            if key == "info_sheet":
+                multi_btn = ttk.Button(
+                    self._paths_frame,
+                    text="＋ Sheets & Columns…",
+                    style="Tiny.TButton",
+                    command=self.manage_sheets,
+                )
+                multi_btn.grid(row=row_idx, column=4, sticky="e", padx=(4, 0), pady=2)
+                Tooltip(multi_btn, "Add multiple Excel/CSV files and select sheets and columns dynamically")
 
         if self._paths_open:
             self._paths_frame.pack(fill="x", pady=(0, 4))
@@ -208,9 +233,9 @@ class CandidateLookup(Tool):
         )
         for col, title, width, stretch in (
             ("pct", "%", 50, False),
-            ("name", "Name", 180, True),
-            ("details", "Position / Details", 180, True),
-            ("tab", "Tab", 110, False),
+            ("name", "Name", 170, True),
+            ("details", "Position / Details", 160, True),
+            ("tab", "Source / Sheet", 165, False),
             ("row", "Row", 45, False),
         ):
             self.cand_tree.heading(col, text=title)
@@ -271,7 +296,8 @@ class CandidateLookup(Tool):
         hdr = ttk.Frame(parent)
         hdr.pack(fill="x", pady=(0, 4))
         self.info_meta_var = tk.StringVar(value="No sheet record selected.")
-        ttk.Label(hdr, textvariable=self.info_meta_var, style="Muted.TLabel", wraplength=380, justify="left").pack(side="left", fill="x", expand=True)
+        self.info_meta_lbl = ttk.Label(hdr, textvariable=self.info_meta_var, style="H3.TLabel", wraplength=380, justify="left")
+        self.info_meta_lbl.pack(side="left", fill="x", expand=True)
 
         self.wa_btn = ttk.Button(hdr, text="💬 WhatsApp", style="Tiny.TButton", command=self._open_whatsapp)
         self.wa_btn.pack(side="right", padx=(4, 0))
@@ -394,12 +420,50 @@ class CandidateLookup(Tool):
         mark = "✔" if exists else "⚠ missing"
         return f"{prefix}: {name}  {mark}"
 
+    def manage_sheets(self) -> None:
+        """Open the dynamic multi-file / multi-sheet / multi-column sheet manager."""
+        from ..ui.candidate_sheets_ui import open_candidate_sheets_dialog
+
+        fallback = resolve_tool_sheet_sources(
+            self.settings,
+            "candidate_lookup",
+            col_key="info_name_column",
+            own_label="Custom",
+            fallback_chain=(
+                ("docpacker", "info_name_column", "Doc Packer sheet"),
+                ("badge_extractor", "info_search_column", "Badge Extractor sheet"),
+                ("cv_sorter", "info_name_column", "CV Sorter sheet"),
+                ("visa", "info_name_column", "Visa Tracker sheet"),
+            ),
+        )
+        open_candidate_sheets_dialog(
+            self.frame,
+            self.app,
+            "candidate_lookup.info_sources",
+            title="Candidate Lookup — Excel / CSV Sources",
+            fallback_sources=fallback,
+            on_saved=self.refresh_search,
+        )
+
     def _refresh_source_labels(self) -> None:
         if not self._source_labels:
             return
         src = self.resolved_sources()
+        sheet_lbl = self._source_labels.get("info_sheet")
+        if sheet_lbl is not None and sheet_lbl.winfo_exists():
+            if len(src.sheets) > 1:
+                exist_cnt = sum(1 for c in src.sheets if c.exists)
+                tab_cnt = sum(len(c.tabs) for c in src.sheets)
+                prefix = "Custom" if any(c.is_override for c in src.sheets) else f"Auto ({src.sheets[0].source})"
+                mark = "✔" if exist_cnt == len(src.sheets) else f"⚠ {exist_cnt}/{len(src.sheets)} ok"
+                tab_part = f" ({tab_cnt} tabs)" if tab_cnt else ""
+                sheet_lbl.configure(text=f"{prefix}: {len(src.sheets)} files{tab_part}  {mark}")
+                Tooltip(sheet_lbl, "\n".join(c.path for c in src.sheets))
+            else:
+                sheet_lbl.configure(text=self._format_source_status(src.sheet.source, src.sheet.path, src.sheet.is_override, src.sheet.exists))
+                Tooltip(sheet_lbl, src.sheet.path or "No automatic or custom path resolved yet.")
+
         mapping = {
-            "info_sheet": (src.sheet.source, src.sheet.path, src.sheet.is_override, src.sheet.exists),
             "cv_folder": (src.cv_folder.source, src.cv_folder.path, src.cv_folder.is_override, src.cv_folder.exists),
             "package_folder": (src.package_folder.source, src.package_folder.path, src.package_folder.is_override, src.package_folder.exists),
             "badge_folder": (src.badge_folder.source, src.badge_folder.path, src.badge_folder.is_override, src.badge_folder.exists),
@@ -501,11 +565,12 @@ class CandidateLookup(Tool):
                     rec.summary_map.get("phone", ""),
                 ) if v
             )
+            tab_disp = f"{rec.source_label} › {rec.tab}" if rec.source_label else rec.tab
             self.cand_tree.insert("", "end", iid=iid, values=(
                 f"{rec.percent}%",
                 rec.candidate_name,
                 details,
-                rec.tab,
+                tab_disp,
                 rec.row,
             ))
 
@@ -566,18 +631,25 @@ class CandidateLookup(Tool):
     def _populate_info(self, rec: CP.SheetRecord | None, profile: CP.CandidateProfile) -> None:
         self.info_tree.delete(*self.info_tree.get_children())
         if rec is None:
-            sheet_note = (
-                f"No sheet matches in {Path(profile.sources.sheet.path).name}."
-                if profile.sources.sheet.path and profile.sources.sheet.exists
-                else "No candidate sheet configured."
-            )
+            if len(profile.sources.sheets) > 1:
+                sheet_note = f"No sheet matches across {len(profile.sources.sheets)} candidate sheets."
+            elif profile.sources.sheet.path and profile.sources.sheet.exists:
+                sheet_note = f"No sheet matches in {Path(profile.sources.sheet.path).name}."
+            else:
+                sheet_note = "No candidate sheet configured."
             self.info_meta_var.set(sheet_note)
             self.wa_btn.configure(state="disabled")
         else:
-            sheet_name = Path(profile.sources.sheet.path).name if profile.sources.sheet.path else "Sheet"
-            self.info_meta_var.set(
-                f"{sheet_name}  •  Tab: {rec.tab}  •  Row {rec.row}  •  Match {rec.percent}% ({rec.matched_by})"
+            sheet_name = (
+                rec.source_label
+                or (Path(rec.source_path).name if rec.source_path else "")
+                or (Path(profile.sources.sheet.path).name if profile.sources.sheet.path else "Sheet")
             )
+            col_part = f" [{rec.matched_column}]" if rec.matched_column else ""
+            self.info_meta_var.set(
+                f"Fetched from: {sheet_name}  •  Sheet: {rec.tab}  •  Row {rec.row}  •  Match {rec.percent}% ({rec.matched_by}{col_part})"
+            )
+            Tooltip(self.info_meta_lbl, rec.source_path or sheet_name)
             for k, v in rec.fields:
                 self.info_tree.insert("", "end", values=(k, v))
             phone = rec.summary_map.get("phone", "")
@@ -732,9 +804,13 @@ class CandidateLookup(Tool):
         self.app.notify("Copied candidate details.", "ok")
 
     def _open_sheet(self) -> None:
-        src = self.resolved_sources().sheet
-        if src.path and Path(src.path).is_file():
-            open_path(src.path)
+        target = (
+            self._selected_record.source_path
+            if self._selected_record is not None and self._selected_record.source_path
+            else self.resolved_sources().sheet.path
+        )
+        if target and Path(target).is_file():
+            open_path(target)
         else:
             info(self.frame, "No candidate sheet file is currently available.")
 

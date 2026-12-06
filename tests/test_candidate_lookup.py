@@ -13,6 +13,8 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from utilshub import app as appmod  # noqa: E402
+from utilshub.core import badges as B  # noqa: E402
+from utilshub.core import candidate_lookup as CL  # noqa: E402
 from utilshub.core import candidate_profile as CP  # noqa: E402
 from utilshub.core.fileops import Journal  # noqa: E402
 from utilshub.core.settings import Settings  # noqa: E402
@@ -230,6 +232,246 @@ def test_file_discovery_exclusions_badges_packages_visa_and_export(tmp_path):
     assert len(written) == 4
     assert (bundle_dir / "candidate_info.txt").is_file()
     assert len(journal.entries("candidate_lookup")) == 3
+
+
+def test_inspect_workbook_and_union_columns(tmp_path):
+    wb = openpyxl.Workbook()
+    ws1 = wb.active
+    ws1.title = "TabA"
+    ws1.append(["Banner Row"])
+    ws1.append(["Full Name", "Agency Ref", "Phone"] + [None] * 250)
+    ws1.append(["Ali Hassan", "AG-101", "9647701112222"])
+
+    ws2 = wb.create_sheet("TabB")
+    ws2.append(["Arabic Name", "Alt Name", "Passport No"])
+    ws2.append(["علي حسن", "Ali H.", "P12345"])
+
+    xlsx = tmp_path / "inspect.xlsx"
+    wb.save(xlsx)
+
+    tabs, cols_by_tab = CL.inspect_workbook(str(xlsx), header_row=2, all_sheets=True)
+    assert tabs == ["TabA", "TabB"]
+    assert cols_by_tab["TabA"] == ["Full Name", "Agency Ref", "Phone"]
+    assert all(not c.startswith("Column ") for c in cols_by_tab["TabA"])
+    assert CL.union_columns(cols_by_tab, ["TabA"]) == ["Full Name", "Agency Ref", "Phone"]
+
+    tabs_r1, cols_r1 = CL.inspect_workbook(str(xlsx), header_row=1, all_sheets=True)
+    assert tabs_r1 == ["TabA", "TabB"]
+    assert cols_r1["TabB"] == ["Arabic Name", "Alt Name", "Passport No"]
+    assert CL.union_columns(cols_r1) == ["Banner Row", "Arabic Name", "Alt Name", "Passport No"]
+
+    csv_file = tmp_path / "people.csv"
+    csv_file.write_text("Full Name,Email,Code\nSara Ali,sara@example.com,C-77\n", encoding="utf-8")
+    csv_tabs, csv_cols = CL.inspect_workbook(str(csv_file), header_row=1, all_sheets=True)
+    assert csv_tabs == ["people"]
+    assert csv_cols["people"] == ["Full Name", "Email", "Code"]
+
+
+def test_multi_file_sheet_and_column_lookup(tmp_path):
+    wb1 = openpyxl.Workbook()
+    s1 = wb1.active
+    s1.title = "Batch1"
+    s1.append(["Full Name", "Agency Ref", "Phone"])
+    s1.append(["Firoj Khan", "A1-100", "9647701111111"])
+    s2 = wb1.create_sheet("Batch2")
+    s2.append(["Full Name", "Alt Name", "Agency Ref"])
+    s2.append(["Zaid Karim", "Ali Hassan", "B2-774"])
+    s3 = wb1.create_sheet("Excluded")
+    s3.append(["Full Name", "Agency Ref"])
+    s3.append(["Hidden Person", "X9-999"])
+    p1 = tmp_path / "wb1.xlsx"
+    wb1.save(p1)
+
+    wb2 = openpyxl.Workbook()
+    m1 = wb2.active
+    m1.title = "Main"
+    m1.append(["Candidate", "Arabic Name", "Badge ID", "Passport No"])
+    m1.append(["Firoj Khan", "فيروج خان", "64847", "P778899"])
+    m2 = wb2.create_sheet("Extra")
+    m2.append(["Candidate", "Alt Name", "Passport No"])
+    m2.append(["Tariq Omar", "Ali Hassan", "P556677"])
+    p2 = tmp_path / "wb2.xlsx"
+    wb2.save(p2)
+
+    # Multi-sheet (excluding "Excluded") & multi-column in find_candidate
+    hits_tabs = CL.find_candidate(
+        str(p1),
+        "B2-774",
+        sheet=["Batch1", "Batch2"],
+        name_column=["Full Name", "Agency Ref", "Alt Name"],
+        threshold=0.75,
+    )
+    assert len(hits_tabs) == 1
+    assert hits_tabs[0].sheet == "Batch2"
+    assert hits_tabs[0].matched_column == "Agency Ref"
+    assert hits_tabs[0].source_path == str(p1)
+    assert CL.find_candidate(str(p1), "X9-999", sheet="Batch1, Batch2", name_column="Full Name, Agency Ref") == []
+    assert len(CL.find_candidate(str(p1), "X9-999", sheet="*", name_column="Full Name, Agency Ref")) == 1
+
+    # Multi-file lookup across SheetSources (including missing + disabled sources)
+    missing = tmp_path / "missing.xlsx"
+    sources = [
+        CL.SheetSource(path=str(p1), sheets=["Batch1", "Batch2"], columns=["Full Name", "Alt Name", "Agency Ref"], label="File One"),
+        CL.SheetSource(path=str(p2), all_sheets=True, columns=["Candidate", "Alt Name"], label="File Two"),
+        CL.SheetSource(path=str(p1), sheets=["Excluded"], columns=["Agency Ref"], enabled=False, label="Disabled"),
+        CL.SheetSource(path=str(missing), label="Missing File"),
+    ]
+    multi_hits, warnings = CL.find_candidate_in_sources(sources, "Ali Hassan", threshold=0.75, limit=10)
+    assert len(multi_hits) == 2
+    assert {h.source_path for h in multi_hits} == {str(p1), str(p2)}
+    assert {h.source_label for h in multi_hits} == {"File One", "File Two"}
+    assert {h.sheet for h in multi_hits} == {"Batch2", "Extra"}
+    assert all(h.matched_column == "Alt Name" for h in multi_hits)
+    assert len(warnings) == 1 and str(missing) in warnings[0]
+
+    # Disabled source ("X9-999" only in Excluded) must not match
+    dis_hits, _ = CL.find_candidate_in_sources(sources, "X9-999", threshold=0.75)
+    assert dis_hits == []
+
+    # match_candidate_in_sources
+    m_hits, m_warn = CL.match_candidate_in_sources(sources, name="Firoj Khan", passport_no="P778899", threshold=0.55)
+    assert len(m_hits) >= 2
+    assert m_hits[0].source_path == str(p2) and m_hits[0].matched_by == "passport"
+    assert any(h.source_path == str(p1) for h in m_hits)
+    assert len(m_warn) == 1
+
+    # CandidateProfile lookup_candidate across multi-file info_sources
+    s = _make_settings(tmp_path)
+    s.set("candidate_lookup.info_sources", [
+        {"path": str(p1), "sheets": ["Batch1", "Batch2"], "columns": ["Full Name", "Alt Name", "Agency Ref"], "header_row": 1, "all_sheets": False, "enabled": True, "label": "Roster 1"},
+        {"path": str(p2), "sheets": [], "columns": ["Candidate", "Alt Name"], "header_row": 1, "all_sheets": True, "enabled": True, "label": "Roster 2"},
+        {"path": str(missing), "sheets": [], "columns": [], "header_row": 1, "all_sheets": False, "enabled": True, "label": "Missing"},
+    ])
+    profile = CP.lookup_candidate("Ali Hassan", s)
+    assert len(profile.sheet_hits) == 2
+    assert {r.source_path for r in profile.sheet_hits} == {str(p1), str(p2)}
+    assert {r.tab for r in profile.sheet_hits} == {"Batch2", "Extra"}
+    assert all(r.matched_column == "Alt Name" for r in profile.sheet_hits)
+    assert len(profile.warnings) == 1
+
+    # Badge Extractor multi-source lookup
+    b_hits, b_warn = B.search_badge_candidates_multi(sources, en_name="Ali Hassan", search_by="en_name", threshold=0.60, limit=10)
+    assert len(b_hits) == 2
+    assert {m.source_path for m in b_hits} == {str(p1), str(p2)}
+    assert {m.sheet for m in b_hits} == {"Batch2", "Extra"}
+    assert all(m.matched_column == "Alt Name" for m in b_hits)
+    assert len(b_warn) == 1
+
+
+def test_resolve_tool_sheet_sources_dedup_and_disable(tmp_path):
+    wb_a = tmp_path / "a.xlsx"
+    wb_b = tmp_path / "b.xlsx"
+    openpyxl.Workbook().save(wb_a)
+    openpyxl.Workbook().save(wb_b)
+
+    s = _make_settings(tmp_path)
+    s.set("docpacker.info_sheet", str(wb_a))
+    s.set("docpacker.info_tab", "Tab1, Tab2")
+    s.set("docpacker.info_name_column", "Full Name, Alt Name")
+    # Disabling wb_a in info_sources prevents silent fallback to legacy docpacker.info_sheet
+    s.set("docpacker.info_sources", [
+        {"path": str(wb_a), "sheets": [], "columns": [], "header_row": 1, "all_sheets": False, "enabled": False},
+        {"path": str(wb_b), "sheets": ["Main"], "columns": ["Name"], "header_row": 1, "all_sheets": False, "enabled": True},
+    ])
+    resolved = CL.resolve_tool_sheet_sources(s, "docpacker")
+    assert [r.path for r in resolved] == [str(wb_b)]
+
+    # When wb_a is not in info_sources, both info_sources (wb_b) and legacy info_sheet (wb_a) are included
+    s.set("docpacker.info_sources", [
+        {"path": str(wb_b), "sheets": ["Main"], "columns": ["Name"], "header_row": 1, "all_sheets": False, "enabled": True},
+    ])
+    resolved2 = CL.resolve_tool_sheet_sources(s, "docpacker")
+    assert [r.path for r in resolved2] == [str(wb_b), str(wb_a)]
+    assert resolved2[1].sheets == ["Tab1", "Tab2"]
+    assert resolved2[1].columns == ["Full Name", "Alt Name"]
+
+
+def test_candidate_sheets_editor_and_settings_window(tmp_path):
+    import tkinter as tk
+    from utilshub.core import autocomplete as autocomplete_core
+    from utilshub.options import shared_pages
+    from utilshub.ui.candidate_sheets_ui import CandidateSheetsEditor
+    from utilshub.ui.folders_panel import feature_path_keys
+    from utilshub.ui.settings_ui import SettingsWindow
+    from utilshub.ui.theme import ThemeManager
+
+    class _MiniApp:
+        sorted_tools = appmod.App.sorted_tools
+
+        def __init__(self):
+            self.tool_classes = appmod.discover_tool_classes()
+            self.settings = _make_settings(tmp_path)
+            self.autocomplete = autocomplete_core.create(self.settings, tmp_path / "learned.json")
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.root.app = self
+            self.theme = ThemeManager(self.root, self.settings)
+            self.theme.apply()
+            self.tools = {cls.id: cls(self) for cls in self.tool_classes}
+            self.aliases = {}
+
+        def settings_pages(self):
+            pages = list(shared_pages())
+            for cls in self.tool_classes:
+                pages.extend(cls.pages())
+            return sorted(pages, key=lambda p: p.order)
+
+    wb1 = tmp_path / "s1.xlsx"
+    wb2 = tmp_path / "s2.xlsx"
+    wb_obj = openpyxl.Workbook()
+    ws_obj = wb_obj.active
+    ws_obj.title = "Sheet"
+    ws_obj.append(["Full Name", "Phone", "Job Title", "Notes"])
+    ws_obj.append(["Ali", "123", "Worker", "ok"])
+    wb_obj.save(wb1)
+    openpyxl.Workbook().save(wb2)
+
+    app = _MiniApp()
+    try:
+        from utilshub.ui.candidate_sheets_ui import _build_sheet_source_dialog
+
+        changes: list[list[dict]] = []
+        ed = CandidateSheetsEditor(app.root, app, [], lambda recs: changes.append(recs))
+        ed.add_record({"path": str(wb1), "sheets": ["Sheet"], "columns": ["Full Name"], "header_row": 1, "enabled": True})
+        ed.add_record({"path": str(wb2), "sheets": [], "columns": [], "header_row": 2, "all_sheets": True, "enabled": True})
+        assert len(ed.get()) == 2
+        ed.tree.selection_set("0")
+        ed.toggle_selected()
+        assert ed.get()[0]["enabled"] is False
+        ed.tree.selection_set("1")
+        ed.move(-1)
+        assert ed.get()[0]["path"] == str(wb2)
+        ed.tree.selection_set("0")
+        ed.duplicate()
+        assert len(ed.get()) == 3
+        assert len(changes) >= 4
+
+        # Verify Add/Save and Cancel buttons fit visibly inside edit_sheet_source_dialog
+        dlg, dlg_state = _build_sheet_source_dialog(
+            app.root,
+            app,
+            {"path": str(wb1), "sheets": ["Sheet"], "columns": ["Full Name"], "header_row": 1, "enabled": True},
+            new=True,
+        )
+        dlg.update()
+        save_btn = dlg_state["save_btn"]
+        cancel_btn = dlg_state["cancel_btn"]
+        assert save_btn.cget("text") == "＋ Add source"
+        assert save_btn.winfo_height() > 0 and cancel_btn.winfo_height() > 0
+        assert save_btn.winfo_rooty() + save_btn.winfo_height() <= dlg.winfo_rooty() + dlg.winfo_height()
+        dlg.destroy()
+
+        # SettingsWindow renders candidate_sheets editor on candidate_lookup page and keeps info_sheet in Folders & paths
+        keys = set(feature_path_keys(app))
+        assert "candidate_lookup.info_sheet" in keys
+        assert "candidate_lookup.info_sources" not in keys
+        win = SettingsWindow.open(app, "candidate_lookup")
+        app.root.update_idletasks()
+        assert "candidate_lookup.info_sources" in {o.key for o in win._page_opts(next(p for p in app.settings_pages() if p.id == "candidate_lookup"))}
+        win.destroy()
+    finally:
+        SettingsWindow._instance = None
+        app.root.destroy()
 
 
 def test_ui_smoke_candidate_lookup():

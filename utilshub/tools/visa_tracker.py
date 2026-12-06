@@ -18,6 +18,7 @@ from tkinter import filedialog, ttk
 
 from ..core import visa as V
 from ..core import visa_files, visa_io
+from ..core.candidate_lookup import SheetSource, resolve_tool_sheet_sources
 from ..core.schema import Opt
 from ..core.settings import data_dir
 from ..core.sheets import write_csv, write_xlsx
@@ -74,11 +75,15 @@ class VisaTracker(Tool):
             Opt("visa.warn_days", 30, "Yellow (soon) from", "int", min=0, max=365, section="Visa rules"),
             Opt("visa.ticket_warn_days", 21, "Warn when there is still no ticket and this many days are left", "int",
                 min=0, max=365, section="Visa rules"),
+            Opt("visa.info_sources", [], "Candidate info sheets (multi-file, multi-sheet, multi-column)",
+                "record", editor="candidate_sheets", section="Candidate info",
+                help="Add multiple Excel/CSV files and choose which sheets and columns to search dynamically."),
             Opt("visa.info_sheet", "", "Candidates sheet (.xlsx / .csv, empty = use DocPacker's sheet)", "file",
                 section="Candidate info", filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
                 help="The 👤 Candidate info button and Visa PDF extractor look candidates up in this sheet."),
-            Opt("visa.info_tab", "", "Tab name (empty = first tab)", "str", section="Candidate info"),
-            Opt("visa.info_name_column", "", "Name column heading (empty = find it automatically)", "str",
+            Opt("visa.info_tab", "", "Tab name(s) (comma-separated, * = all, empty = first tab)", "str",
+                section="Candidate info"),
+            Opt("visa.info_name_column", "", "Column heading(s) to search (comma-separated, empty = auto)", "str",
                 section="Candidate info"),
             Opt("visa.info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
                 section="Candidate info"),
@@ -153,23 +158,29 @@ class VisaTracker(Tool):
     def my_name(self) -> str:
         return (self.get("my_name") or "").strip()
 
+    def candidate_sheet_sources(self) -> list[SheetSource]:
+        """Return configured candidate sheets for Visa Tracker (falling back to DocPacker / Candidate Lookup)."""
+        return resolve_tool_sheet_sources(
+            self.settings,
+            "visa",
+            col_key="info_name_column",
+            own_label="Visa Tracker sheet",
+            fallback_chain=[
+                ("docpacker", "info_name_column", "DocPacker sheet"),
+                ("candidate_lookup", "info_name_column", "Candidate Lookup sheet"),
+            ],
+        )
+
     def candidate_sheet_config(self) -> tuple[str, str, str, int]:
-        """Return (path, tab, name_column, header_row), falling back to DocPacker's sheet when visa.info_sheet is empty."""
-        path = str(self.get("info_sheet") or "").strip()
-        if path:
+        """Return primary (path, tab, name_column, header_row), falling back to DocPacker's sheet when empty."""
+        sources = self.candidate_sheet_sources()
+        if sources:
+            s = sources[0]
             return (
-                path,
-                str(self.get("info_tab") or ""),
-                str(self.get("info_name_column") or ""),
-                int(self.get("info_header_row") or 1),
-            )
-        dp_path = str(self.settings.get("docpacker.info_sheet", "") or "").strip()
-        if dp_path:
-            return (
-                dp_path,
-                str(self.settings.get("docpacker.info_tab", "") or ""),
-                str(self.settings.get("docpacker.info_name_column", "") or ""),
-                int(self.settings.get("docpacker.info_header_row", 1) or 1),
+                s.path,
+                "*" if s.all_sheets else ", ".join(s.sheets),
+                ", ".join(s.columns),
+                s.header_row,
             )
         return ("", "", "", 1)
 
@@ -405,10 +416,11 @@ class VisaTracker(Tool):
 
     # ------------------------------------------------------------------ candidate info pop-up
     def show_candidate_info(self) -> None:
-        """One click: a pop-up with the selected candidate's row from the sheet chosen in settings (same as DocPacker)."""
+        """One click: a pop-up with the selected candidate's row from the configured sheet(s)."""
         p = (self._people() or [None])[0]
+        sources = self.candidate_sheet_sources()
         path, tab, name_col, header_row = self.candidate_sheet_config()
-        if not path:
+        if not sources:
             if confirm(self.frame, "No candidates sheet is chosen yet.\n\nOpen the settings to choose one?"):
                 self.app.open_settings(self.id)
             return
@@ -418,6 +430,7 @@ class VisaTracker(Tool):
         show_candidate_info_popup(
             self.frame, self.app, p.name, path, tab, name_col, header_row,
             passport_no=p.passport_no, settings_tool_id=self.id,
+            sources=sources,
         )
 
     # ------------------------------------------------------------------ table

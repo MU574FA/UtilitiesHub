@@ -14,10 +14,11 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from . import candidate_lookup as CL
 from .badges import _badge_no_score, _clean_cv_label, _name_similarity_score, transliterate_arabic
-from .candidate_lookup import _norm_passport
+from .candidate_lookup import _norm_passport, _score_cell_value, parse_multi_values, resolve_tool_sheet_sources
 from .fileops import transfer
 from .fuzzy import lev_ratio, prep_name
 from .settings import data_dir
@@ -69,6 +70,7 @@ def clear_caches() -> None:
     _BOOK_CACHE.clear()
     _TABLE_CACHE.clear()
     _DIR_CACHE.clear()
+    CL.clear_caches()
 
 
 # --------------------------------------------------------------------------- path resolution
@@ -104,6 +106,10 @@ class SheetConfig:
     source: str
     is_override: bool
     exists: bool
+    tabs: list[str] = field(default_factory=list)
+    columns: list[str] = field(default_factory=list)
+    all_sheets: bool = False
+    label: str = ""
 
 
 @dataclass
@@ -113,6 +119,11 @@ class CandidateSources:
     package_folder: ResolvedSource
     badge_folder: ResolvedSource
     visa_folder: ResolvedSource
+    sheets: list[SheetConfig] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.sheets and self.sheet.path:
+            self.sheets = [self.sheet]
 
 
 def _pick_source(candidates: list[tuple[str, str]], is_dir: bool = True) -> ResolvedSource:
@@ -132,53 +143,47 @@ def _pick_source(candidates: list[tuple[str, str]], is_dir: bool = True) -> Reso
     return ResolvedSource("", "Not configured", is_override=False, exists=False)
 
 
-def resolve_sheet_config(settings) -> SheetConfig:
-    """Resolve candidate sheet path/tab/column/header_row from custom override or tool settings."""
-    custom = str(settings.get("candidate_lookup.info_sheet", "") or "").strip()
-    if custom:
-        try:
-            hdr = max(1, int(settings.get("candidate_lookup.info_header_row", 1) or 1))
-        except (TypeError, ValueError):
-            hdr = 1
-        return SheetConfig(
-            path=custom,
-            tab=str(settings.get("candidate_lookup.info_tab", "") or "").strip(),
-            name_column=str(settings.get("candidate_lookup.info_name_column", "") or "").strip(),
-            header_row=hdr,
-            source="Custom",
-            is_override=True,
-            exists=Path(custom).is_file(),
-        )
-
-    candidates: list[tuple[str, str, str, int, str]] = []
-    specs = (
-        ("docpacker", "info_sheet", "info_tab", "info_name_column", "info_header_row", "Doc Packer sheet"),
-        ("badge_extractor", "info_sheet", "info_tab", "info_search_column", "info_header_row", "Badge Extractor sheet"),
-        ("cv_sorter", "info_sheet", "info_tab", "info_name_column", "info_header_row", "CV Sorter sheet"),
-        ("visa", "info_sheet", "info_tab", "info_name_column", "info_header_row", "Visa Tracker sheet"),
+def _sheet_source_to_config(src: CL.SheetSource) -> SheetConfig:
+    return SheetConfig(
+        path=src.path,
+        tab=(src.sheets[0] if src.sheets else ""),
+        name_column=(src.columns[0] if src.columns else ""),
+        header_row=src.header_row,
+        source=src.source,
+        is_override=src.is_override,
+        exists=src.exists,
+        tabs=list(src.sheets),
+        columns=list(src.columns),
+        all_sheets=src.all_sheets,
+        label=src.display_name,
     )
-    for prefix, sheet_k, tab_k, col_k, hdr_k, label in specs:
-        p = str(settings.get(f"{prefix}.{sheet_k}", "") or "").strip()
-        if not p:
-            continue
-        try:
-            hdr = max(1, int(settings.get(f"{prefix}.{hdr_k}", 1) or 1))
-        except (TypeError, ValueError):
-            hdr = 1
-        candidates.append((
-            p,
-            str(settings.get(f"{prefix}.{tab_k}", "") or "").strip(),
-            str(settings.get(f"{prefix}.{col_k}", "") or "").strip(),
-            hdr,
-            label,
-        ))
 
-    for p, tab, col, hdr, label in candidates:
-        if Path(p).is_file():
-            return SheetConfig(p, tab, col, hdr, label, is_override=False, exists=True)
-    if candidates:
-        p, tab, col, hdr, label = candidates[0]
-        return SheetConfig(p, tab, col, hdr, label, is_override=False, exists=False)
+
+def resolve_sheet_configs(settings) -> list[SheetConfig]:
+    """Resolve all configured candidate sheet sources (custom overrides or tool fallbacks)."""
+    sources = resolve_tool_sheet_sources(
+        settings,
+        "candidate_lookup",
+        col_key="info_name_column",
+        own_label="Custom",
+        fallback_chain=(
+            ("docpacker", "info_name_column", "Doc Packer sheet"),
+            ("badge_extractor", "info_search_column", "Badge Extractor sheet"),
+            ("cv_sorter", "info_name_column", "CV Sorter sheet"),
+            ("visa", "info_name_column", "Visa Tracker sheet"),
+        ),
+    )
+    return [_sheet_source_to_config(s) for s in sources]
+
+
+def resolve_sheet_config(settings) -> SheetConfig:
+    """Resolve primary candidate sheet path/tab/column/header_row from custom override or tool settings."""
+    configs = resolve_sheet_configs(settings)
+    if configs:
+        for cfg in configs:
+            if cfg.exists:
+                return cfg
+        return configs[0]
     return SheetConfig("", "", "", 1, "Not configured", is_override=False, exists=False)
 
 
@@ -255,12 +260,22 @@ def resolve_visa_folder(settings) -> ResolvedSource:
 
 def resolve_sources(settings) -> CandidateSources:
     """Resolve all candidate data sources from settings."""
-    sheet = resolve_sheet_config(settings)
+    sheets = resolve_sheet_configs(settings)
+    sheet = next((c for c in sheets if c.exists), sheets[0]) if sheets else SheetConfig(
+        "", "", "", 1, "Not configured", is_override=False, exists=False,
+    )
     cv = resolve_cv_folder(settings)
     pkg = resolve_package_folder(settings, cv_folder=cv.path)
     badge = resolve_badge_folder(settings, cv_folder=cv.path)
     visa = resolve_visa_folder(settings)
-    return CandidateSources(sheet=sheet, cv_folder=cv, package_folder=pkg, badge_folder=badge, visa_folder=visa)
+    return CandidateSources(
+        sheet=sheet,
+        cv_folder=cv,
+        package_folder=pkg,
+        badge_folder=badge,
+        visa_folder=visa,
+        sheets=sheets,
+    )
 
 
 # --------------------------------------------------------------------------- data models
@@ -273,6 +288,9 @@ class SheetRecord:
     matched_by: str
     fields: list[tuple[str, str]]
     summary_map: dict[str, str] = field(default_factory=dict)
+    source_path: str = ""
+    source_label: str = ""
+    matched_column: str = ""
 
     @property
     def percent(self) -> int:
@@ -439,14 +457,31 @@ def _phone_score(query_digits: str, cell_val: str) -> float:
     return 0.0
 
 
-def _resolve_name_col_idx(headers: list[str], name_column: str) -> int:
-    wanted = (name_column or "").strip()
-    if wanted:
-        low = [h.casefold() for h in headers]
-        if wanted.casefold() in low:
-            return low.index(wanted.casefold())
-        raise SheetError(f"The sheet has no column called '{wanted}'. Columns: {', '.join(headers[:25])}")
-    return guess_name_column(headers)
+def _resolve_search_col_indices(
+    headers: list[str],
+    columns: Sequence[str] | str = "",
+    *,
+    strict: bool = True,
+) -> list[int]:
+    if not headers:
+        return []
+    wanted = parse_multi_values(columns, exact_candidates=headers)
+    if not wanted:
+        return [guess_name_column(headers)]
+    low_map = {h.casefold(): idx for idx, h in enumerate(headers)}
+    found: list[int] = []
+    seen: set[int] = set()
+    missing: list[str] = []
+    for w in wanted:
+        idx = low_map.get(w.casefold())
+        if idx is None:
+            missing.append(w)
+        elif idx not in seen:
+            seen.add(idx)
+            found.append(idx)
+    if strict and missing:
+        raise SheetError(f"The sheet has no column called '{missing[0]}'. Columns: {', '.join(headers[:25])}")
+    return found or [guess_name_column(headers)]
 
 
 def _search_table(
@@ -455,13 +490,21 @@ def _search_table(
     query: str,
     name_column: str = "",
     threshold: float = 0.55,
+    *,
+    columns: Sequence[str] | str = "",
+    strict_columns: bool = True,
+    source_path: str = "",
+    source_label: str = "",
 ) -> list[SheetRecord]:
     if not table.headers or not table.rows:
         return []
-    name_col = _resolve_name_col_idx(table.headers, name_column)
-    active_set = set(active_cols)
-    if name_col not in active_set:
-        active_cols = sorted(active_set | {name_col})
+    col_spec: Sequence[str] | str = columns if columns else name_column
+    search_cols = _resolve_search_col_indices(table.headers, col_spec, strict=strict_columns)
+    guessed_name = guess_name_column(table.headers)
+    name_col = guessed_name if (not parse_multi_values(col_spec, exact_candidates=table.headers) or guessed_name in search_cols) else search_cols[0]
+
+    active_set = set(active_cols) | set(search_cols) | {name_col}
+    active_cols = sorted(active_set)
 
     pp_cols = [
         i for i in active_cols
@@ -470,7 +513,7 @@ def _search_table(
     badge_cols = [i for i in active_cols if _BADGE_HDR.search(table.headers[i])]
     phone_cols = [i for i in active_cols if _PHONE_HDR.search(table.headers[i])]
     email_cols = [i for i in active_cols if _EMAIL_HDR.search(table.headers[i])]
-    ar_cols = [i for i in active_cols if i != name_col and _AR_NAME_HDR.search(table.headers[i])]
+    ar_cols = [i for i in active_cols if i not in search_cols and _AR_NAME_HDR.search(table.headers[i])]
 
     q_clean = query.strip()
     q_pp = _norm_passport(q_clean)
@@ -489,12 +532,13 @@ def _search_table(
         cand_name = cell_text(row[name_col]).strip() if name_col < len(row) else ""
         best_score = 0.0
         matched_by = "name"
+        matched_col = ""
 
         # 1. Exact passport match
         if len(q_pp) >= 5 and pp_cols:
             for ci in pp_cols:
                 if ci < len(row) and _norm_passport(cell_text(row[ci])) == q_pp:
-                    best_score, matched_by = 1.0, "passport"
+                    best_score, matched_by, matched_col = 1.0, "passport", table.headers[ci]
                     break
 
         # 2. Badge number match
@@ -503,7 +547,7 @@ def _search_table(
                 if ci < len(row):
                     s_badge = _badge_no_score(q_digits, cell_text(row[ci]))
                     if s_badge > best_score:
-                        best_score, matched_by = s_badge, "badge_no"
+                        best_score, matched_by, matched_col = s_badge, "badge_no", table.headers[ci]
 
         # 3. Email match
         if best_score < 0.98 and q_is_email and email_cols:
@@ -511,10 +555,10 @@ def _search_table(
                 if ci < len(row):
                     ev = cell_text(row[ci]).strip().casefold()
                     if ev == q_lower:
-                        best_score, matched_by = 0.99, "email"
+                        best_score, matched_by, matched_col = 0.99, "email", table.headers[ci]
                         break
-                    if q_lower in ev:
-                        best_score, matched_by = max(best_score, 0.90), "email"
+                    if q_lower in ev and 0.90 > best_score:
+                        best_score, matched_by, matched_col = 0.90, "email", table.headers[ci]
 
         # 4. Phone match
         if best_score < 0.96 and len(q_digits) >= 6 and phone_cols:
@@ -522,16 +566,29 @@ def _search_table(
                 if ci < len(row):
                     s_phone = _phone_score(q_digits, cell_text(row[ci]))
                     if s_phone > best_score:
-                        best_score, matched_by = s_phone, "phone"
+                        best_score, matched_by, matched_col = s_phone, "phone", table.headers[ci]
 
-        # 5. Name match (English / Arabic / transliteration)
-        if best_score < 0.99 and cand_name:
-            for nq in name_queries:
-                s_name = _name_similarity_score(nq, cand_name)
-                if s_name > best_score:
-                    best_score, matched_by = s_name, "name"
+        # 5. Selected search columns (name, Arabic name, custom columns, codes, etc.)
+        if best_score < 1.0:
+            for ci in search_cols:
+                if ci >= len(row):
+                    continue
+                val = cell_text(row[ci]).strip()
+                if not val:
+                    continue
+                col_hdr = table.headers[ci]
+                for nq in name_queries:
+                    s_name = _name_similarity_score(nq, val)
+                    if s_name > best_score:
+                        best_score, matched_by, matched_col = s_name, "name", col_hdr
+                if best_score < 1.0:
+                    s_val, by_val = _score_cell_value(q_clean, val, use_passport_name=False)
+                    if s_val > best_score:
+                        best_score = s_val
+                        matched_by = by_val if ci != name_col else ("name" if by_val == "exact" else by_val)
+                        matched_col = col_hdr
 
-        # 6. Arabic name column match
+        # 6. Extra Arabic name column match
         if best_score < 0.99 and ar_cols:
             for ci in ar_cols:
                 if ci < len(row):
@@ -540,7 +597,7 @@ def _search_table(
                         for nq in name_queries:
                             s_ar = _name_similarity_score(nq, av)
                             if s_ar > best_score:
-                                best_score, matched_by = s_ar, "arabic_name"
+                                best_score, matched_by, matched_col = s_ar, "arabic_name", table.headers[ci]
 
         if best_score >= threshold:
             fields = [
@@ -557,6 +614,9 @@ def _search_table(
                 matched_by=matched_by,
                 fields=fields,
                 summary_map=summary,
+                source_path=source_path,
+                source_label=source_label,
+                matched_column=matched_col,
             ))
 
     hits.sort(key=lambda r: (-r.score, r.row))
@@ -571,7 +631,7 @@ def search_sheet(
     threshold: float = 0.55,
     limit: int = 15,
 ) -> list[SheetRecord]:
-    """Search one tab (or all tabs) of the resolved candidate sheet."""
+    """Search configured tab(s) (or all tabs) and column(s) of a candidate sheet."""
     q = (query or "").strip()
     if not q or not cfg.path:
         return []
@@ -579,17 +639,40 @@ def search_sheet(
     if not book.names:
         return []
 
-    if not all_tabs:
-        tab_name = cfg.tab or book.names[0]
-        table, active_cols = _cached_table(cfg.path, tab_name, cfg.header_row)
-        return _search_table(table, active_cols, q, cfg.name_column, threshold)[:max(1, limit)]
+    effective_all_tabs = bool(all_tabs or cfg.all_sheets or cfg.tab.strip() == "*")
+    wanted_tabs = list(cfg.tabs) if cfg.tabs else ([] if cfg.tab.strip() == "*" else parse_multi_values(cfg.tab, exact_candidates=book.names))
+    wanted_cols = list(cfg.columns) if cfg.columns else parse_multi_values(cfg.name_column)
+
+    if effective_all_tabs:
+        tabs_to_search = list(book.names)
+    elif wanted_tabs:
+        by_low = {n.casefold(): n for n in book.names}
+        tabs_to_search = []
+        seen_tabs: set[str] = set()
+        missing_tabs: list[str] = []
+        for wt in wanted_tabs:
+            actual = by_low.get(wt.casefold())
+            if actual is None:
+                missing_tabs.append(wt)
+            elif actual.casefold() not in seen_tabs:
+                seen_tabs.add(actual.casefold())
+                tabs_to_search.append(actual)
+        if not tabs_to_search:
+            raise SheetError(f"The sheet has no tab called '{missing_tabs[0]}'. Tabs: {', '.join(book.names)}")
+        if len(wanted_tabs) == 1 and missing_tabs:
+            raise SheetError(f"The sheet has no tab called '{missing_tabs[0]}'. Tabs: {', '.join(book.names)}")
+    else:
+        tabs_to_search = [book.names[0]]
+
+    multi_tab = len(tabs_to_search) > 1 or effective_all_tabs
+    strict_cols = (not multi_tab) and len(wanted_cols) <= 1
+    src_label = cfg.label or Path(cfg.path).name
 
     all_hits: list[SheetRecord] = []
-    for tab_name in book.names:
+    for tab_name in tabs_to_search:
         try:
             table, active_cols = _cached_table(cfg.path, tab_name, cfg.header_row)
-            # If the configured header_row yields empty rows or only Column N placeholders on another tab, retry row 1
-            if cfg.header_row > 1 and (
+            if multi_tab and cfg.header_row > 1 and (
                 not table.rows
                 or (table.headers and all(_PLACEHOLDER_COL_RE.match(h) for h in table.headers[:10]))
             ):
@@ -598,15 +681,60 @@ def search_sheet(
                     table, active_cols = t1, c1
             if not table.rows:
                 continue
-            name_col = ""
-            if cfg.name_column and any(h.casefold() == cfg.name_column.casefold() for h in table.headers):
-                name_col = cfg.name_column
-            all_hits.extend(_search_table(table, active_cols, q, name_col, threshold))
+            all_hits.extend(_search_table(
+                table,
+                active_cols,
+                q,
+                threshold=threshold,
+                columns=wanted_cols,
+                strict_columns=strict_cols,
+                source_path=cfg.path,
+                source_label=src_label,
+            ))
         except SheetError:
+            if not multi_tab:
+                raise
             continue
 
     all_hits.sort(key=lambda r: (-r.score, r.tab.casefold(), r.row))
     return all_hits[:max(1, limit)]
+
+
+def search_sheets(
+    configs: Sequence[SheetConfig],
+    query: str,
+    *,
+    all_tabs: bool = False,
+    threshold: float = 0.55,
+    limit: int = 15,
+) -> tuple[list[SheetRecord], list[str]]:
+    """Search across multiple `SheetConfig` sources. Returns `(hits, warnings)`."""
+    q = (query or "").strip()
+    if not q:
+        return [], []
+    all_hits: list[SheetRecord] = []
+    warnings: list[str] = []
+    for cfg in configs:
+        if not cfg.path:
+            continue
+        if not cfg.exists:
+            warnings.append(f"Candidate sheet not found: {cfg.path}")
+            continue
+        try:
+            all_hits.extend(search_sheet(
+                cfg,
+                q,
+                all_tabs=all_tabs,
+                threshold=threshold,
+                limit=limit,
+            ))
+        except SheetError as exc:
+            warnings.append(str(exc))
+        except Exception as exc:
+            warnings.append(f"Sheet lookup error ({cfg.label or Path(cfg.path).name}): {exc}")
+
+    all_hits.sort(key=lambda r: (-r.score, (r.source_label or r.source_path).casefold(), r.tab.casefold(), r.row))
+    return all_hits[:max(1, limit)], warnings
 
 
 # --------------------------------------------------------------------------- file indexing & matching
@@ -1072,22 +1200,15 @@ def lookup_candidate(
         return CandidateProfile(query="", sources=sources)
 
     sheet_hits: list[SheetRecord] = []
-    if sources.sheet.path:
-        if sources.sheet.exists:
-            try:
-                sheet_hits = search_sheet(
-                    sources.sheet,
-                    q,
-                    all_tabs=all_tabs,
-                    threshold=threshold,
-                    limit=limit,
-                )
-            except SheetError as exc:
-                warnings.append(str(exc))
-            except Exception as exc:
-                warnings.append(f"Sheet lookup error: {exc}")
-        else:
-            warnings.append(f"Candidate sheet not found: {sources.sheet.path}")
+    if sources.sheets:
+        sheet_hits, sheet_warnings = search_sheets(
+            sources.sheets,
+            q,
+            all_tabs=all_tabs,
+            threshold=threshold,
+            limit=limit,
+        )
+        warnings.extend(sheet_warnings)
 
     active_record = selected_record or (sheet_hits[0] if sheet_hits else None)
     cvs, packages, badges, visa_hits = lookup_files_for_record(

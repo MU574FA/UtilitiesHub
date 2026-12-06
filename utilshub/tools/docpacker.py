@@ -10,7 +10,7 @@ from tkinter import filedialog, ttk
 from ..core import aidocs, ocr, whatsapp as wa
 from ..core.aidocs import AiContext, detect_groups  # noqa: F401  (detect_groups is re-exported here)
 from ..core.aitasks import FieldAsk
-from ..core.candidate_lookup import find_candidate
+from ..core.candidate_lookup import SheetSource, find_candidate, resolve_tool_sheet_sources
 from ..core.sheets import SheetError
 from ..core.docpack_util import (  # noqa: F401  (re-exported)
     compress_at_least, custom_keys, draw_cover, page_info, visa_remaining_days,
@@ -30,6 +30,7 @@ from ..ui.autocomplete import attach as autocomplete
 from ..ui.date_fetch import DateFetchDropdown
 from ..ui.thumbs import ThumbGrid, ThumbItem
 from ..ui.viewer import PageViewer
+from ..ui.visa_dialogs import show_candidate_info_popup
 from ..ui.whatsapp_import import WhatsAppImport
 from ..ui.widgets import DataTable, Tooltip, confirm, error, info as info_box, modal
 from .base import Command, Tool
@@ -109,11 +110,15 @@ class DocPacker(Tool):
             Opt("docpacker.visa_days", 90, "Visa duration (days)", "int", min=1, max=3650,
                 section="Documents & checks",
                 help="Total visa days used to calculate remaining visa days between today and the expected joining date (default 90)."),
+            Opt("docpacker.info_sources", [], "Candidate info sheets (multi-file, multi-sheet, multi-column)",
+                "record", editor="candidate_sheets", section="Candidate info",
+                help="Add multiple Excel/CSV files and choose which sheets and columns to search dynamically."),
             Opt("docpacker.info_sheet", "", "Candidates sheet (.xlsx / .csv)", "file", section="Candidate info",
                 filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
                 help="The 👤 Candidate info button looks the name up in this sheet and shows the row in a pop-up."),
-            Opt("docpacker.info_tab", "", "Tab name (empty = first tab)", "str", section="Candidate info"),
-            Opt("docpacker.info_name_column", "", "Name column heading (empty = find it automatically)", "str",
+            Opt("docpacker.info_tab", "", "Tab name(s) (comma-separated, * = all, empty = first tab)", "str",
+                section="Candidate info"),
+            Opt("docpacker.info_name_column", "", "Column heading(s) to search (comma-separated, empty = auto)", "str",
                 section="Candidate info"),
             Opt("docpacker.info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
                 section="Candidate info"),
@@ -1417,67 +1422,34 @@ class DocPacker(Tool):
         ttk.Button(bar, text="Cancel", command=top.destroy).pack(side="right", padx=6)
 
     # ------------------------------------------------------------------ candidate info pop-up
+    def candidate_sheet_sources(self) -> list[SheetSource]:
+        """Return configured candidate sheets for DocPacker (falling back to Candidate Lookup if empty)."""
+        return resolve_tool_sheet_sources(
+            self.settings,
+            "docpacker",
+            col_key="info_name_column",
+            own_label="DocPacker sheet",
+            fallback_chain=[("candidate_lookup", "info_name_column", "Candidate Lookup sheet")],
+        )
+
     def show_candidate_info(self) -> None:
-        """One click: a pop-up with the candidate's row from the sheet chosen in the settings."""
+        """One click: a pop-up with the candidate's row from the configured sheet(s)."""
         name = self.name_var.get().strip()
-        path = str(self.get("info_sheet") or "").strip()
-        if not path:
+        sources = self.candidate_sheet_sources()
+        if not sources:
             if confirm(self.frame, "No candidates sheet is chosen yet.\n\nOpen the settings to choose one?"):
                 self.app.open_settings(self.id)
             return
         if not name:
             info_box(self.frame, "Type the candidate's name first.")
             return
-        try:
-            hits = find_candidate(path, name, str(self.get("info_tab") or ""), str(self.get("info_name_column") or ""),
-                                  int(self.get("info_header_row") or 1))
-        except SheetError as exc:
-            error(self.frame, str(exc))
-            return
-        except Exception as exc:
-            error(self.frame, f"Could not read the sheet: {exc}")
-            return
-        if not hits:
-            info_box(self.frame, f"No row for “{name}” was found in {Path(path).name}.")
-            return
-        top, body = modal(self.frame, f"Candidate info - {name}", 460, 0)
-        top.transient(self.frame.winfo_toplevel())
-        top.bind("<Escape>", lambda e: top.destroy())
-        head = tk.StringVar()
-        ttk.Label(body, textvariable=head, style="Muted.TLabel", wraplength=420, justify="left").pack(anchor="w")
-        tree = ttk.Treeview(body, columns=("field", "value"), show="headings", height=min(14, max(len(h.fields) for h in hits)),
-                            selectmode="browse")
-        tree.heading("field", text="Field")
-        tree.heading("value", text="Value")
-        tree.column("field", width=150, stretch=False)
-        tree.column("value", width=280)
-
-        def show(i: int) -> None:
-            h = hits[i]
-            head.set(f"{Path(path).name} - row {h.row} - match {h.score:.0%}")
-            tree.delete(*tree.get_children())
-            for k, v in h.fields:
-                tree.insert("", "end", values=(k, v))
-
-        if len(hits) > 1:                                      # several similar names: let the user pick the right one
-            labels = [f"{h.fields[0][1] if h.fields else '?'}  ({h.score:.0%}, row {h.row})" for h in hits]
-            pick = tk.StringVar(value=labels[0])
-            cb = ttk.Combobox(body, textvariable=pick, values=labels, state="readonly")
-            cb.pack(fill="x", pady=(6, 0))
-            cb.bind("<<ComboboxSelected>>", lambda e: show(labels.index(pick.get())))
-        tree.pack(fill="both", expand=True, pady=6)
-
-        def copy_row() -> None:
-            sel = tree.selection()
-            rows = [tree.item(s, "values") for s in sel] or [tree.item(c, "values") for c in tree.get_children()]
-            top.clipboard_clear()
-            top.clipboard_append("\n".join(f"{k}: {v}" for k, v in rows))
-
-        bar = ttk.Frame(body)
-        bar.pack(fill="x")
-        ttk.Button(bar, text="Close", style="Accent.TButton", command=top.destroy).pack(side="right")
-        ttk.Button(bar, text="Copy", command=copy_row).pack(side="right", padx=6)
-        show(0)
+        show_candidate_info_popup(
+            self.frame,
+            self.app,
+            name,
+            settings_tool_id=self.id,
+            sources=sources,
+        )
 
     # ------------------------------------------------------------------ package
     def ordered_pieces(self) -> list[tuple[Entry, Piece]]:

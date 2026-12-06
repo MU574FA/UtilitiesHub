@@ -140,6 +140,12 @@ check("Source status label shows CV Sorter output", "CV Sorter output" in tool._
 tool.lookup("Firoj Khan")
 faketk.flush()
 check("Sheet matches populated", len(tool.cand_tree.get_children()) >= 1)
+check(
+    "Single-file lookup shows source › sheet in cand_tree and Fetched from in info_meta",
+    "collab.xlsx › Candidates" in str(tool.cand_tree.item("cand_0", "values")[3])
+    and "Fetched from:" in tool.info_meta_var.get(),
+    (tool.cand_tree.item("cand_0", "values"), tool.info_meta_var.get()),
+)
 check("Info tree populated", len(tool.info_tree.get_children()) >= 4)
 check("CV tree matched only CVs (not Documents/Badges)", len(tool.file_trees["cv"].get_children()) >= 1)
 cv_names = [tool.file_trees["cv"].item(i, "values")[1] for i in tool.file_trees["cv"].get_children()]
@@ -173,6 +179,78 @@ check(
     bundle_dir.is_dir() and (bundle_dir / "candidate_info.txt").is_file() and len(list(bundle_dir.iterdir())) >= 4,
     list(bundle_dir.iterdir()) if bundle_dir.is_dir() else "missing",
 )
+
+# 7. Multi-file, multi-sheet, multi-column dynamic lookup & CandidateSheetsEditor smoke
+wb_extra = openpyxl.Workbook()
+ew1 = wb_extra.active
+ew1.title = "AgencyA"
+ew1.append(["Candidate", "Agency Ref", "Phone"])
+ew1.append(["Firoj Khan", "REF-771", "9647701234567"])
+ew2 = wb_extra.create_sheet("AgencyB")
+ew2.append(["Candidate", "Alt Name", "Agency Ref"])
+ew2.append(["Nadia Ali", "Firoj Khan", "REF-882"])
+extra_sheet_path = tmp / "extra_roster.xlsx"
+wb_extra.save(extra_sheet_path)
+
+app.settings.set("candidate_lookup.info_sources", [
+    {
+        "path": str(sheet_path),
+        "sheets": ["Candidates"],
+        "columns": ["Full Name"],
+        "header_row": 1,
+        "all_sheets": False,
+        "enabled": True,
+        "label": "Collab",
+    },
+    {
+        "path": str(extra_sheet_path),
+        "sheets": ["AgencyA", "AgencyB"],
+        "columns": ["Candidate", "Alt Name", "Agency Ref"],
+        "header_row": 1,
+        "all_sheets": False,
+        "enabled": True,
+        "label": "Extra",
+    },
+])
+CP.clear_caches()
+tool._refresh_source_labels()
+check(
+    "Multi-file status label summarizes multiple Excel files",
+    "2 files" in tool._source_labels["info_sheet"]._kw["text"],
+    tool._source_labels["info_sheet"]._kw["text"],
+)
+
+tool.lookup("Firoj Khan")
+faketk.flush()
+cand_tabs = [tool.cand_tree.item(i, "values")[3] for i in tool.cand_tree.get_children()]
+check(
+    "Multi-file lookup shows hits from both workbooks with source › tab",
+    any("Collab › Candidates" in t for t in cand_tabs) and any("Extra › AgencyA" in t for t in cand_tabs),
+    cand_tabs,
+)
+check(
+    "Info meta shows matched column and source",
+    "Fetched from:" in tool.info_meta_var.get() and "Match" in tool.info_meta_var.get() and "[" in tool.info_meta_var.get(),
+    tool.info_meta_var.get(),
+)
+
+tool.lookup("REF-882")
+faketk.flush()
+check(
+    "Multi-column lookup matches custom Agency Ref column in second tab",
+    len(tool.cand_tree.get_children()) >= 1 and "[Agency Ref]" in tool.info_meta_var.get(),
+    tool.info_meta_var.get(),
+)
+
+from utilshub.ui.candidate_sheets_ui import CandidateSheetsEditor  # noqa: E402
+ed = CandidateSheetsEditor(app.root, app, app.settings.get("candidate_lookup.info_sources"))
+check("CandidateSheetsEditor builds cleanly under faketk", len(ed.get()) == 2)
+ed.tree.selection_set("0")
+ed.toggle_selected()
+check("CandidateSheetsEditor toggles enabled state", ed.get()[0]["enabled"] is False)
+ed.tree.selection_set("1")
+ed.move(-1)
+check("CandidateSheetsEditor reorders rows", ed.get()[0]["label"] == "Extra")
 
 passed = sum(1 for _, ok in results if ok)
 print(f"\n{passed}/{len(results)} checks passed")

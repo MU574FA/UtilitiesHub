@@ -13,15 +13,23 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, ttk
-from typing import Callable
+from typing import Callable, Sequence
 
 from PIL import ImageTk
 
 from ..core import visa as V
 from ..core import visa_files, visa_io
-from ..core.candidate_lookup import Hit, match_candidate, match_status
+from ..core.candidate_lookup import (
+    Hit,
+    SheetSource,
+    match_candidate,
+    match_candidate_in_sources,
+    match_status,
+    parse_multi_values,
+)
 from ..core.render import PreviewUnavailable
 from ..core.sheets import SheetError, load_book
+from ..core.system import open_path
 from ..core.textutil import slugify
 from .autocomplete import attach as autocomplete
 from .thumbs import ThumbGrid, ThumbItem
@@ -105,13 +113,32 @@ def _bind_close(top: tk.Misc, close: Callable[[], None]) -> None:
 
 
 # --------------------------------------------------------------------------- candidate info pop-up (same as DocPacker)
-def show_candidate_info_popup(parent: tk.Misc, app, name: str, path: str, tab: str = "", name_column: str = "",
+def show_candidate_info_popup(parent: tk.Misc, app, name: str, path: str = "", tab: str = "", name_column: str = "",
                               header_row: int = 1, passport_no: str = "", dob: str = "",
                               settings_tool_id: str = "visa",
-                              on_apply: Callable[[Hit], None] | None = None) -> tk.Misc | None:
-    """Show the candidate's row from the configured spreadsheet in a pop-up (same style as DocPacker)."""
-    path = (path or "").strip()
-    if not path:
+                              on_apply: Callable[[Hit], None] | None = None,
+                              *,
+                              sources: Sequence[SheetSource] | None = None) -> tk.Misc | None:
+    """Show the candidate's row from one or more configured spreadsheets in a pop-up."""
+    effective_sources: list[SheetSource]
+    if sources is not None:
+        effective_sources = [s for s in sources if s.enabled and s.path]
+    else:
+        clean_path = (path or "").strip()
+        if clean_path:
+            raw_tab = (tab or "").strip()
+            all_sheets = raw_tab == "*"
+            effective_sources = [SheetSource(
+                path=clean_path,
+                sheets=[] if all_sheets else parse_multi_values(raw_tab),
+                columns=parse_multi_values(name_column),
+                header_row=max(1, int(header_row or 1)),
+                all_sheets=all_sheets,
+            )]
+        else:
+            effective_sources = []
+
+    if not effective_sources:
         if confirm(parent, "No candidates sheet is chosen yet.\n\nOpen the settings to choose one?"):
             app.open_settings(settings_tool_id)
         return None
@@ -120,45 +147,75 @@ def show_candidate_info_popup(parent: tk.Misc, app, name: str, path: str, tab: s
     if not name and not passport_no:
         info(parent, "Select a candidate or enter a name first.")
         return None
-    try:
-        hits = match_candidate(path, name=name, passport_no=passport_no, dob=dob, sheet=tab,
-                               name_column=name_column, header_row=header_row, threshold=0.55)
-    except SheetError as exc:
-        error(parent, str(exc))
-        return None
-    except Exception as exc:
-        error(parent, f"Could not read the sheet: {exc}")
+
+    hits, errs = match_candidate_in_sources(
+        effective_sources,
+        name=name,
+        passport_no=passport_no,
+        dob=dob,
+        threshold=0.55,
+        limit=10,
+    )
+    if errs and not hits:
+        error(parent, "\n".join(errs))
         return None
     if not hits:
         label = name or passport_no
-        info(parent, f"No row for “{label}” was found in {Path(path).name}.")
+        src_desc = (
+            f"{len(effective_sources)} sheets"
+            if len(effective_sources) > 1
+            else Path(effective_sources[0].path).name
+        )
+        info(parent, f"No row for “{label}” was found in {src_desc}.")
         return None
 
-    top, body = modal(parent, f"Candidate info - {name or passport_no}", 480, 0)
+    top, body = modal(parent, f"Candidate info - {name or passport_no}", 530, 0)
     top.transient(parent.winfo_toplevel())
     top.bind("<Escape>", lambda e: top.destroy())
     head = tk.StringVar()
-    ttk.Label(body, textvariable=head, style="Muted.TLabel", wraplength=440, justify="left").pack(anchor="w")
+    sub_head = tk.StringVar()
+    head_lbl = ttk.Label(body, textvariable=head, style="H3.TLabel", wraplength=490, justify="left")
+    head_lbl.pack(anchor="w")
+    sub_lbl = ttk.Label(body, textvariable=sub_head, style="Muted.TLabel", wraplength=490, justify="left")
+    sub_lbl.pack(anchor="w", pady=(0, 2))
     tree = ttk.Treeview(body, columns=("field", "value"), show="headings",
                         height=min(14, max(len(h.fields) for h in hits)), selectmode="browse")
     tree.heading("field", text="Field")
     tree.heading("value", text="Value")
     tree.column("field", width=155, stretch=False)
-    tree.column("value", width=295)
+    tree.column("value", width=340)
 
     current = [0]
+
+    def _hit_source_disp(h: Hit) -> str:
+        fname = Path(h.source_path).name if h.source_path else Path(effective_sources[0].path).name
+        if h.source_label and h.source_label != fname:
+            return f"{h.source_label} ({fname})"
+        return fname
 
     def show(i: int) -> None:
         current[0] = i
         h = hits[i]
-        how = {"passport": "passport match", "dob+name": "DOB + name", "partial_name": "partial name"}.get(h.matched_by, "name")
-        head.set(f"{Path(path).name} - row {h.row} - match {h.score:.0%} ({how})")
+        how = {"passport": "passport match", "dob+name": "DOB + name", "partial_name": "partial name",
+               "exact": "exact match", "contains": "text match"}.get(h.matched_by, h.matched_by or "name")
+        src_disp = _hit_source_disp(h)
+        tab_part = f"  •  Sheet: {h.sheet}" if h.sheet else ""
+        col_part = f" [{h.matched_column}]" if h.matched_column else ""
+        head.set(f"Fetched from: {src_disp}{tab_part}  •  Row {h.row}")
+        path_part = f"  •  {h.source_path}" if h.source_path else ""
+        sub_head.set(f"Match {h.score:.0%} ({how}{col_part}){path_part}")
+        Tooltip(head_lbl, h.source_path or src_disp)
         tree.delete(*tree.get_children())
         for k, v in h.fields:
             tree.insert("", "end", values=(k, v))
 
     if len(hits) > 1:
-        labels = [f"{h.candidate_name or (h.fields[0][1] if h.fields else '?')}  ({h.score:.0%}, row {h.row})" for h in hits]
+        labels = []
+        for h in hits:
+            src_disp = _hit_source_disp(h)
+            tab_suffix = f" › {h.sheet}" if h.sheet else ""
+            cand_lbl = h.candidate_name or (h.fields[0][1] if h.fields else "?")
+            labels.append(f"{cand_lbl}  ({h.score:.0%}  •  {src_disp}{tab_suffix}  •  row {h.row})")
         pick = tk.StringVar(value=labels[0])
         cb = ttk.Combobox(body, textvariable=pick, values=labels, state="readonly")
         cb.pack(fill="x", pady=(6, 0))
@@ -171,6 +228,22 @@ def show_candidate_info_popup(parent: tk.Misc, app, name: str, path: str, tab: s
         top.clipboard_clear()
         top.clipboard_append("\n".join(f"{k}: {v}" for k, v in rows))
 
+    def open_source_file() -> None:
+        h = hits[current[0]]
+        target = h.source_path or effective_sources[0].path
+        if target and Path(target).is_file():
+            open_path(target)
+
+    def open_sheets() -> None:
+        from .candidate_sheets_ui import open_candidate_sheets_dialog
+        open_candidate_sheets_dialog(
+            top,
+            app,
+            f"{settings_tool_id}.info_sources",
+            title="Candidate Info Excel Sources",
+            fallback_sources=effective_sources,
+        )
+
     bar = ttk.Frame(body)
     bar.pack(fill="x")
     if on_apply is not None:
@@ -178,6 +251,8 @@ def show_candidate_info_popup(parent: tk.Misc, app, name: str, path: str, tab: s
             on_apply(hits[current[0]])
             top.destroy()
         ttk.Button(bar, text="Fill empty fields", command=apply_now).pack(side="left")
+    ttk.Button(bar, text="Open file", command=open_source_file).pack(side="left", padx=(6 if on_apply is not None else 0, 0))
+    ttk.Button(bar, text="⚙ Sheets…", command=open_sheets).pack(side="left", padx=(6, 0))
     ttk.Button(bar, text="Close", style="Accent.TButton", command=top.destroy).pack(side="right")
     ttk.Button(bar, text="Copy", command=copy_row).pack(side="right", padx=6)
     show(0)
@@ -375,6 +450,7 @@ class PersonDialog:
 
     # ------------------------------------------------------------------ actions
     def show_candidate_info(self) -> None:
+        sources = self.tool.candidate_sheet_sources() if hasattr(self.tool, "candidate_sheet_sources") else None
         path, tab, name_col, header_row = self.tool.candidate_sheet_config()
 
         def apply_hit(hit: Hit) -> None:
@@ -391,6 +467,7 @@ class PersonDialog:
         show_candidate_info_popup(
             self.win, self.app, self.vars["name"].get().strip(), path, tab, name_col, header_row,
             passport_no=self.vars["passport_no"].get().strip(), settings_tool_id=self.tool.id, on_apply=apply_hit,
+            sources=sources,
         )
 
     def fill_from_passport(self) -> None:
@@ -995,7 +1072,17 @@ class VisaPdfImportDialog:
         from ..core import ocr
         cfg = ocr.OcrConfig.from_settings(self.app.settings)
         ocr_pages = self.tool.get("find_ocr_pages")
+        sources = self.tool.candidate_sheet_sources() if hasattr(self.tool, "candidate_sheet_sources") else []
         sheet_path, sheet_tab, name_col, header_row = self.tool.candidate_sheet_config()
+        if not sources and sheet_path:
+            all_sh = (sheet_tab or "").strip() == "*"
+            sources = [SheetSource(
+                path=sheet_path,
+                sheets=[] if all_sh else parse_multi_values(sheet_tab),
+                columns=parse_multi_values(name_col),
+                header_row=max(1, int(header_row or 1)),
+                all_sheets=all_sh,
+            )]
         source = self.source
 
         def work(job):
@@ -1004,19 +1091,22 @@ class VisaPdfImportDialog:
             matches: list[tuple[list[Hit], str]] = []
             sheet_err = ""
             for ex in extracted:
-                if sheet_path and not sheet_err:
-                    try:
-                        hits = match_candidate(
-                            sheet_path, name=ex.full_name, passport_no=ex.passport_no, dob=ex.date_of_birth,
-                            sheet=sheet_tab, name_column=name_col, header_row=header_row, threshold=0.55,
-                        )
-                        matches.append((hits, match_status(hits)))
-                    except Exception as exc:
-                        sheet_err = str(exc)
+                if sources and not sheet_err:
+                    hits, errs = match_candidate_in_sources(
+                        sources,
+                        name=ex.full_name,
+                        passport_no=ex.passport_no,
+                        dob=ex.date_of_birth,
+                        threshold=0.55,
+                    )
+                    if errs and not hits:
+                        sheet_err = errs[0]
                         matches.append(([], "nosheet"))
+                    else:
+                        matches.append((hits, match_status(hits)))
                 else:
                     matches.append(([], "nosheet"))
-            return extracted, matches, err, sheet_path, sheet_err
+            return extracted, matches, err, sources, sheet_err
 
         self.app.jobs.submit(work, "Extracting visas from PDF", tool=self.tool.id, on_done=self._extract_done,
                              on_error=self._extract_failed, serial_key="visa.pdf_import")
@@ -1028,10 +1118,13 @@ class VisaPdfImportDialog:
     def _extract_done(self, result) -> None:
         if not self.win.winfo_exists():
             return
-        extracted, matches, err, sheet_path, sheet_err = result
+        extracted, matches, err, sources, sheet_err = result
         self._sheet_error = sheet_err
-        if sheet_path and not sheet_err:
-            self.sheet_lbl.configure(text=f"Candidate sheet: {Path(sheet_path).name}")
+        if sources and not sheet_err:
+            if len(sources) > 1:
+                self.sheet_lbl.configure(text=f"Candidate sheets: {len(sources)} files")
+            else:
+                self.sheet_lbl.configure(text=f"Candidate sheet: {Path(sources[0].path).name}")
         elif sheet_err:
             self.sheet_lbl.configure(text=f"Sheet error: {sheet_err}", style="Warn.TLabel")
         else:
@@ -1065,7 +1158,7 @@ class VisaPdfImportDialog:
                 "notes": " | ".join(note_parts),
             }
             # Default selection: if candidate sheet is active, check confirmed matches; otherwise check all visas
-            default_use = bool(ex.is_visa and (mstate == "match" if (sheet_path and not sheet_err) else True))
+            default_use = bool(ex.is_visa and (mstate == "match" if (sources and not sheet_err) else True))
             self.items.append(VisaImportItem(
                 page=ex.page, extracted=ex, selected=default_use, candidate_hits=hits,
                 match_state=mstate, selected_hit_idx=0, existing_id=twin.id if twin else "", fields=fields,
@@ -1282,11 +1375,13 @@ class VisaPdfImportDialog:
         it = self._item_by_page(self.current_page)
         if it is None:
             return
+        sources = self.tool.candidate_sheet_sources() if hasattr(self.tool, "candidate_sheet_sources") else None
         path, tab, name_col, header_row = self.tool.candidate_sheet_config()
         show_candidate_info_popup(
             self.win, self.app, it.fields.get("name", ""), path, tab, name_col, header_row,
             passport_no=it.fields.get("passport_no", ""), dob=it.extracted.date_of_birth,
             settings_tool_id=self.tool.id,
+            sources=sources,
         )
 
     # ------------------------------------------------------------------ confirm import

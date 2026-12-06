@@ -18,6 +18,7 @@ from typing import Callable
 
 from ..core import ocr
 from ..core.badges import find_candidate_cvs
+from ..core.candidate_lookup import SheetSource, resolve_tool_sheet_sources
 from ..core.cv_compare import CvSimilarity, StoredCvMatch, compare_cvs, sort_stored_matches
 from ..core.fields import (
     ExtractContext,
@@ -468,10 +469,12 @@ class ReviewDialog(tk.Toplevel):
     def show_candidate_info(self) -> None:
         """Open the Candidate Info lookup popup for the current full name."""
         name = self._first_field_value("name", "name")
+        sources = self.tool.candidate_sheet_sources()
         path, tab, name_col, header_row = self.tool.candidate_sheet_config()
         show_candidate_info_popup(
             self, self.app, name, path, tab, name_col, header_row,
             settings_tool_id=self.tool.id,
+            sources=sources,
         )
 
     def search_whatsapp(self) -> None:
@@ -793,11 +796,15 @@ class CvSorter(Tool):
                 help="Name of one of the clipboard formats below (empty = off)"),
             Opt(p + "preview_position", "right", "Preview position", "choice", section="Review window",
                 choices=[("right", "Beside the form"), ("bottom", "Below the form"), ("none", "No preview")]),
+            Opt(p + "info_sources", [], "Candidate info sheets (multi-file, multi-sheet, multi-column)",
+                "record", editor="candidate_sheets", section="Candidate info",
+                help="Add multiple Excel/CSV files and choose which sheets and columns to search dynamically."),
             Opt(p + "info_sheet", "", "Candidates sheet (.xlsx / .csv)", "file", section="Candidate info",
                 filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
                 help="The 👤 button in the review window looks the candidate up in this sheet (empty = uses DocPacker's or Visa Tracker's sheet)."),
-            Opt(p + "info_tab", "", "Tab name (empty = first tab)", "str", section="Candidate info"),
-            Opt(p + "info_name_column", "", "Name column heading (empty = find it automatically)", "str",
+            Opt(p + "info_tab", "", "Tab name(s) (comma-separated, * = all, empty = first tab)", "str",
+                section="Candidate info"),
+            Opt(p + "info_name_column", "", "Column heading(s) to search (comma-separated, empty = auto)", "str",
                 section="Candidate info"),
             Opt(p + "info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
                 section="Candidate info"),
@@ -831,26 +838,32 @@ class CvSorter(Tool):
     def specs(self) -> list[FieldSpec]:
         return parse_specs(self.get("fields") or [])
 
+    def candidate_sheet_sources(self) -> list[SheetSource]:
+        """Return configured/fallback candidate `SheetSource`s."""
+        return resolve_tool_sheet_sources(
+            self.settings,
+            "cv_sorter",
+            col_key="info_name_column",
+            own_label="CV Sorter sheet",
+            fallback_chain=(
+                ("docpacker", "info_name_column", "DocPacker sheet"),
+                ("candidate_lookup", "info_name_column", "Candidate Lookup sheet"),
+                ("visa", "info_name_column", "Visa Tracker sheet"),
+                ("badge_extractor", "info_search_column", "Badge Extractor sheet"),
+            ),
+        )
+
     def candidate_sheet_config(self) -> tuple[str, str, str, int]:
-        """Return (path, tab, name_column, header_row), falling back to other tools' sheets when empty."""
-        for prefix, col_key in (
-            ("cv_sorter", "info_name_column"),
-            ("docpacker", "info_name_column"),
-            ("visa", "info_name_column"),
-            ("badge_extractor", "info_search_column"),
-        ):
-            path = str(self.settings.get(f"{prefix}.info_sheet", "") or "").strip()
-            if path:
-                try:
-                    header_row = int(self.settings.get(f"{prefix}.info_header_row", 1) or 1)
-                except (TypeError, ValueError):
-                    header_row = 1
-                return (
-                    path,
-                    str(self.settings.get(f"{prefix}.info_tab", "") or "").strip(),
-                    str(self.settings.get(f"{prefix}.{col_key}", "") or "").strip(),
-                    header_row,
-                )
+        """Return primary (path, tab, name_column, header_row), falling back to other tools' sheets when empty."""
+        sources = self.candidate_sheet_sources()
+        if sources:
+            s = sources[0]
+            return (
+                s.path,
+                "*" if s.all_sheets else ", ".join(s.sheets),
+                ", ".join(s.columns),
+                s.header_row,
+            )
         return ("", "", "", 1)
 
     def extensions(self) -> list[str]:

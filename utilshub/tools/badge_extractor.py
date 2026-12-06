@@ -14,6 +14,7 @@ from typing import Callable
 
 from ..core import badges as B
 from ..core import llm, ocr
+from ..core.candidate_lookup import SheetSource, resolve_tool_sheet_sources
 from ..core.fileops import predicted_name, transfer
 from ..core.schema import Opt
 from ..core.sheets import SheetError
@@ -98,13 +99,16 @@ class BadgeExtractor(Tool):
             Opt("badge_extractor.crop_mode", "auto", "Badge text region", "choice",
                 choices=B.CROP_MODE_CHOICES, section="OCR",
                 help="'Auto' tries the right text area first (skipping the left photo) and falls back to full image."),
+            Opt("badge_extractor.info_sources", [], "Candidate info sheets (multi-file, multi-sheet, multi-column)",
+                "record", editor="candidate_sheets", section="Candidate sheet",
+                help="Add one or more Excel/CSV files and choose which sheets and columns to check dynamically."),
             Opt("badge_extractor.info_sheet", "", "Names / Candidates sheet (.xlsx / .csv)", "file",
                 section="Candidate sheet",
                 filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All", "*.*")],
                 help="Excel/CSV sheet checked by similarity for each badge (and by the Candidate Info button)."),
-            Opt("badge_extractor.info_tab", "", "Sheet tab name (empty = first tab)", "str",
+            Opt("badge_extractor.info_tab", "", "Sheet tab name(s) (comma-separated, * = all, empty = first)", "str",
                 section="Candidate sheet"),
-            Opt("badge_extractor.info_search_column", "", "Column heading to search (empty = auto-detect)", "str",
+            Opt("badge_extractor.info_search_column", "", "Column heading(s) to search (comma-separated, empty = auto)", "str",
                 section="Candidate sheet"),
             Opt("badge_extractor.info_header_row", 1, "Row that holds the column headings", "int",
                 min=1, max=50, section="Candidate sheet"),
@@ -194,9 +198,9 @@ class BadgeExtractor(Tool):
         self.folders_btn.pack(side="left")
         Tooltip(self.folders_btn, "Show or hide Watch / Input and Output folders")
 
-        sheet_btn = ttk.Button(bar, text="📋 Sheet…", command=self.pick_sheet)
+        sheet_btn = ttk.Button(bar, text="📋 Sheets…", command=self.manage_sheets)
         sheet_btn.pack(side="left", padx=(4, 0))
-        Tooltip(sheet_btn, "Choose Excel / CSV candidate sheet")
+        Tooltip(sheet_btn, "Manage Excel / CSV candidate sheets, tabs, and search columns")
 
         gear_btn = ttk.Button(bar, text="⚙", width=3, command=lambda: self.app.open_settings(self.id))
         gear_btn.pack(side="right")
@@ -471,7 +475,7 @@ class BadgeExtractor(Tool):
         mtree_host.pack(fill="both", expand=True)
         self.match_tree = ttk.Treeview(
             mtree_host,
-            columns=("pct", "name", "row", "by", "details"),
+            columns=("pct", "name", "source", "row", "by", "details"),
             show="headings",
             height=4,
             selectmode="browse",
@@ -481,11 +485,12 @@ class BadgeExtractor(Tool):
         m_ys.pack(side="right", fill="y")
         self.match_tree.pack(fill="both", expand=True)
         for col, heading, width in (
-            ("pct", "%", 52),
-            ("name", "Candidate Name", 155),
+            ("pct", "%", 48),
+            ("name", "Candidate Name", 145),
+            ("source", "Source / Sheet", 130),
             ("row", "Row", 42),
-            ("by", "By", 70),
-            ("details", "Details", 175),
+            ("by", "By", 68),
+            ("details", "Details", 155),
         ):
             self.match_tree.heading(col, text=heading)
             self.match_tree.column(col, width=width, stretch=(col == "details"))
@@ -712,32 +717,38 @@ class BadgeExtractor(Tool):
         self._extract_items(new_items)
 
     # ------------------------------------------------------------------ OCR + Excel matching jobs
-    def _effective_sheet(self) -> tuple[str, str, str, int]:
-        """Return (sheet_path, tab, search_column, header_row), falling back to DocPacker if enabled."""
-        path = str(self.get("info_sheet") or "").strip()
-        if path:
-            return (
-                path,
-                str(self.get("info_tab") or "").strip(),
-                str(self.get("info_search_column") or "").strip(),
-                int(self.get("info_header_row") or 1),
-            )
+    def _effective_sheets(self) -> list[SheetSource]:
+        """Return all configured/fallback candidate `SheetSource`s."""
+        chain: list[tuple[str, str, str]] = []
         if bool(self.get("use_docpacker_sheet_fallback")):
-            dp_path = str(self.settings.get("docpacker.info_sheet", "") or "").strip()
-            if dp_path:
-                return (
-                    dp_path,
-                    str(self.settings.get("docpacker.info_tab", "") or "").strip(),
-                    str(self.settings.get("docpacker.info_name_column", "") or "").strip(),
-                    int(self.settings.get_int("docpacker.info_header_row", 1) or 1),
-                )
+            chain.append(("docpacker", "info_name_column", "DocPacker sheet"))
+        chain.append(("candidate_lookup", "info_name_column", "Candidate Lookup sheet"))
+        return resolve_tool_sheet_sources(
+            self.settings,
+            "badge_extractor",
+            col_key="info_search_column",
+            own_label="Badge Extractor sheet",
+            fallback_chain=chain,
+        )
+
+    def _effective_sheet(self) -> tuple[str, str, str, int]:
+        """Return primary (sheet_path, tab, search_column, header_row), falling back if enabled."""
+        sources = self._effective_sheets()
+        if sources:
+            s = sources[0]
+            return (
+                s.path,
+                "*" if s.all_sheets else ", ".join(s.sheets),
+                ", ".join(s.columns),
+                s.header_row,
+            )
         return ("", "", "", 1)
 
     def _extract_items(self, items: list[BadgeItem]) -> None:
         cfg = ocr.OcrConfig.from_settings(self.settings)
         langs = str(self.get("ocr_languages") or "ara+eng").strip() or "ara+eng"
         crop_mode = str(self.get("crop_mode") or "auto")
-        sheet_path, sheet_tab, search_col, header_row = self._effective_sheet()
+        sources = self._effective_sheets()
         search_by = str(self.get("search_by") or "en_name")
         thr = max(0.30, min(1.0, int(self.get("similarity_threshold") or 55) / 100.0))
         max_m = max(1, int(self.get("max_matches") or 10))
@@ -752,22 +763,18 @@ class BadgeExtractor(Tool):
                     data = B.extract_badge(it.path, cfg, languages=langs, crop_mode=crop_mode, rotation=it.rotation)
                     matches: list[B.CandidateMatch] = []
                     m_err = ""
-                    if sheet_path and Path(sheet_path).is_file():
-                        try:
-                            matches = B.search_badge_candidates(
-                                sheet_path,
-                                en_name=data.en_name,
-                                ar_name=data.ar_name,
-                                badge_no=data.badge_no,
-                                search_by=search_by,
-                                sheet=sheet_tab,
-                                search_column=search_col,
-                                header_row=header_row,
-                                threshold=thr,
-                                limit=max_m,
-                            )
-                        except Exception as exc:
-                            m_err = str(exc)
+                    if sources:
+                        matches, errs = B.search_badge_candidates_multi(
+                            sources,
+                            en_name=data.en_name,
+                            ar_name=data.ar_name,
+                            badge_no=data.badge_no,
+                            search_by=search_by,
+                            threshold=thr,
+                            limit=max_m,
+                        )
+                        if errs and not matches:
+                            m_err = errs[0]
                     out.append((it.id, data, matches, m_err, ""))
                 except Exception as exc:
                     out.append((it.id, None, [], "", str(exc)))
@@ -1083,42 +1090,47 @@ class BadgeExtractor(Tool):
         if self._current() is not None:
             self.check_matches_current()
 
+    def manage_sheets(self) -> None:
+        from ..ui.candidate_sheets_ui import open_candidate_sheets_dialog
+
+        def on_saved() -> None:
+            self._refresh_status()
+            if self._current() is not None:
+                self.check_matches_current()
+
+        open_candidate_sheets_dialog(
+            self.frame,
+            self.app,
+            "badge_extractor.info_sources",
+            title="Badge Extractor — Candidate Info Sheets",
+            fallback_sources=self._effective_sheets(),
+            on_saved=on_saved,
+        )
+
     def check_matches_current(self) -> None:
         it = self._current()
         if it is None:
             return
-        sheet_path, sheet_tab, search_col, header_row = self._effective_sheet()
-        if not sheet_path:
+        sources = self._effective_sheets()
+        if not sources:
             if self.built:
-                self.match_lbl.configure(text="No Excel sheet selected. Click 'Choose Excel sheet…' above.")
+                self.match_lbl.configure(text="No Excel sheet selected. Click 'Sheets…' above.")
             return
         search_by = self.search_by_var.get() if self.built else str(self.get("search_by") or "en_name")
         thr = max(0.30, min(1.0, int(self.get("similarity_threshold") or 55) / 100.0))
         max_m = max(1, int(self.get("max_matches") or 10))
-        try:
-            matches = B.search_badge_candidates(
-                sheet_path,
-                en_name=it.en_name,
-                ar_name=it.ar_name,
-                badge_no=it.badge_no,
-                search_by=search_by,
-                sheet=sheet_tab,
-                search_column=search_col,
-                header_row=header_row,
-                threshold=thr,
-                limit=max_m,
-            )
-            it.matches = matches
-            it.selected_match = matches[0] if matches else None
-            it.match_error = ""
-        except SheetError as exc:
-            it.matches = []
-            it.selected_match = None
-            it.match_error = str(exc)
-        except Exception as exc:
-            it.matches = []
-            it.selected_match = None
-            it.match_error = f"Could not read sheet: {exc}"
+        matches, errs = B.search_badge_candidates_multi(
+            sources,
+            en_name=it.en_name,
+            ar_name=it.ar_name,
+            badge_no=it.badge_no,
+            search_by=search_by,
+            threshold=thr,
+            limit=max_m,
+        )
+        it.matches = matches
+        it.selected_match = matches[0] if matches else None
+        it.match_error = errs[0] if (errs and not matches) else ""
 
         if self.built:
             self._populate_matches_tree(it)
@@ -1129,37 +1141,47 @@ class BadgeExtractor(Tool):
     def _populate_matches_tree(self, it: BadgeItem) -> None:
         self.match_tree.delete(*self.match_tree.get_children())
         self._match_map.clear()
-        sheet_path, _, _, _ = self._effective_sheet()
+        sources = self._effective_sheets()
+        src_desc = (
+            f"{len(sources)} sheets"
+            if len(sources) > 1
+            else (Path(sources[0].path).name if sources else "")
+        )
         if it.match_error:
             self.match_lbl.configure(text=f"Sheet error: {it.match_error}", style="Warn.TLabel")
             self._set_tab_label(self._match_tab, "📋 Excel Matches")
             return
-        if not sheet_path:
-            self.match_lbl.configure(text="No Excel sheet selected. Click 'Sheet…' above to compare names.", style="Muted.TLabel")
+        if not sources:
+            self.match_lbl.configure(text="No Excel sheet selected. Click 'Sheets…' above to compare names.", style="Muted.TLabel")
             self._set_tab_label(self._match_tab, "📋 Excel Matches")
             return
         if not it.matches:
-            self.match_lbl.configure(text=f"No similar rows found in {Path(sheet_path).name}.", style="Muted.TLabel")
+            self.match_lbl.configure(text=f"No similar rows found in {src_desc}.", style="Muted.TLabel")
             self._set_tab_label(self._match_tab, "📋 Excel Matches (0)")
             return
         if B.has_ambiguous_matches(it.matches):
             self.match_lbl.configure(
-                text=f"⚠ {len(it.matches)} similar names in {Path(sheet_path).name} — verify which row is right:",
+                text=f"⚠ {len(it.matches)} similar names in {src_desc} — verify which row is right:",
                 style="Warn.TLabel",
             )
             self._set_tab_label(self._match_tab, f"⚠ Excel Matches ({len(it.matches)})")
         else:
             self.match_lbl.configure(
-                text=f"{len(it.matches)} match(es) in {Path(sheet_path).name} (top: {it.matches[0].percent}%):",
+                text=f"{len(it.matches)} match(es) in {src_desc} (top: {it.matches[0].percent}%):",
                 style="Muted.TLabel",
             )
             self._set_tab_label(self._match_tab, f"📋 Excel Matches ({len(it.matches)})")
         for idx, m in enumerate(it.matches):
             mid = f"m-{idx}"
             self._match_map[mid] = m
+            src_disp = (
+                f"{Path(m.source_path).name} › {m.sheet}"
+                if (m.source_path and m.sheet)
+                else (Path(m.source_path).name if m.source_path else m.sheet)
+            )
             self.match_tree.insert(
                 "", "end", iid=mid,
-                values=(f"{m.percent}%", m.name_value or m.matched_value, m.row, m.matched_by, m.summary()),
+                values=(f"{m.percent}%", m.name_value or m.matched_value, src_disp, m.row, m.matched_by, m.summary()),
             )
         first = self.match_tree.get_children()
         if first:
@@ -1200,10 +1222,10 @@ class BadgeExtractor(Tool):
     def show_candidate_info(self) -> None:
         """DocPacker-style Candidate Info popup, enhanced to compare multiple similar matches with percentages."""
         it = self._current()
-        sheet_path, sheet_tab, search_col, header_row = self._effective_sheet()
-        if not sheet_path:
-            if confirm(self.frame, "No candidates spreadsheet is chosen yet.\n\nChoose an Excel/CSV sheet now?"):
-                self.pick_sheet()
+        sources = self._effective_sheets()
+        if not sources:
+            if confirm(self.frame, "No candidates spreadsheet is chosen yet.\n\nConfigure candidate Excel/CSV sheets now?"):
+                self.manage_sheets()
             return
         en = self.en_var.get().strip() if self.built else (it.en_name if it else "")
         ar = self.ar_var.get().strip() if self.built else (it.ar_name if it else "")
@@ -1214,24 +1236,17 @@ class BadgeExtractor(Tool):
         search_by = self.search_by_var.get() if self.built else str(self.get("search_by") or "en_name")
         thr = max(0.30, min(1.0, int(self.get("similarity_threshold") or 55) / 100.0))
         max_m = max(1, int(self.get("max_matches") or 10))
-        try:
-            hits = B.search_badge_candidates(
-                sheet_path,
-                en_name=en,
-                ar_name=ar,
-                badge_no=bn,
-                search_by=search_by,
-                sheet=sheet_tab,
-                search_column=search_col,
-                header_row=header_row,
-                threshold=thr,
-                limit=max_m,
-            )
-        except SheetError as exc:
-            error(self.frame, str(exc))
-            return
-        except Exception as exc:
-            error(self.frame, f"Could not read the spreadsheet: {exc}")
+        hits, errs = B.search_badge_candidates_multi(
+            sources,
+            en_name=en,
+            ar_name=ar,
+            badge_no=bn,
+            search_by=search_by,
+            threshold=thr,
+            limit=max_m,
+        )
+        if errs and not hits:
+            error(self.frame, "\n".join(errs))
             return
 
         if it is not None:
@@ -1240,31 +1255,35 @@ class BadgeExtractor(Tool):
                 self._populate_matches_tree(it)
                 self._upsert_queue_row(it)
 
+        src_desc = f"{len(sources)} sheets" if len(sources) > 1 else Path(sources[0].path).name
         if not hits:
             query_lbl = en or ar or bn
-            info(self.frame, f"No similar rows for “{query_lbl}” were found in {Path(sheet_path).name} (threshold {int(thr * 100)}%).")
+            info(self.frame, f"No similar rows for “{query_lbl}” were found in {src_desc} (threshold {int(thr * 100)}%).")
             return
 
         title_name = en or ar or bn
-        top, body = modal(self.frame, f"Candidate Info Check — {title_name}", 560, 0)
+        top, body = modal(self.frame, f"Candidate Info Check — {title_name}", 590, 0)
         top.transient(self.frame.winfo_toplevel())
         top.bind("<Escape>", lambda _e: top.destroy())
 
         head = tk.StringVar()
-        ttk.Label(body, textvariable=head, style="Muted.TLabel", wraplength=520, justify="left").pack(anchor="w")
+        head_lbl = ttk.Label(body, textvariable=head, style="H3.TLabel", wraplength=550, justify="left")
+        head_lbl.pack(anchor="w")
 
         # Multi-match selector list (shows all similar names with their percentages!)
         active_idx = [0]
         if len(hits) > 1:
             ttk.Label(body, text=f"{len(hits)} similar candidates found — select one to inspect:",
                       style="H3.TLabel").pack(anchor="w", pady=(6, 2))
-            cand_tree = ttk.Treeview(body, columns=("pct", "name", "row", "by"), show="headings",
+            cand_tree = ttk.Treeview(body, columns=("pct", "name", "source", "row", "by"), show="headings",
                                      height=min(6, len(hits)), selectmode="browse")
-            for col, label, w in (("pct", "Match %", 70), ("name", "Candidate", 250), ("row", "Row", 55), ("by", "Matched By", 95)):
+            for col, label, w in (("pct", "Match %", 65), ("name", "Candidate", 200), ("source", "Sheet / Tab", 140), ("row", "Row", 48), ("by", "Matched By", 90)):
                 cand_tree.heading(col, text=label)
                 cand_tree.column(col, width=w, stretch=(col == "name"))
             for i, h in enumerate(hits):
-                cand_tree.insert("", "end", iid=str(i), values=(f"{h.percent}%", h.name_value or h.matched_value, h.row, h.matched_by))
+                src_name = Path(h.source_path).name if h.source_path else Path(sources[0].path).name
+                src_tab = f"{src_name} ({h.sheet})" if h.sheet else src_name
+                cand_tree.insert("", "end", iid=str(i), values=(f"{h.percent}%", h.name_value or h.matched_value, src_tab, h.row, h.matched_by))
             cand_tree.pack(fill="x", pady=(0, 6))
         else:
             cand_tree = None
@@ -1274,13 +1293,17 @@ class BadgeExtractor(Tool):
         tree.heading("field", text="Field")
         tree.heading("value", text="Value")
         tree.column("field", width=165, stretch=False)
-        tree.column("value", width=350)
+        tree.column("value", width=360)
         tree.pack(fill="both", expand=True, pady=(0, 6))
 
         def show_hit(i: int) -> None:
             active_idx[0] = i
             h = hits[i]
-            head.set(f"{Path(sheet_path).name}  •  Row {h.row}  •  Similarity {h.percent}%  (matched by {h.matched_by})")
+            src_name = Path(h.source_path).name if h.source_path else Path(sources[0].path).name
+            tab_part = f"  •  Sheet: {h.sheet}" if h.sheet else ""
+            col_part = f" [{h.matched_column}]" if h.matched_column else ""
+            head.set(f"Fetched from: {src_name}{tab_part}  •  Row {h.row}  •  Similarity {h.percent}%  (matched by {h.matched_by}{col_part})")
+            Tooltip(head_lbl, h.source_path or src_name)
             tree.delete(*tree.get_children())
             for k, v in h.fields:
                 tree.insert("", "end", values=(k, v))
@@ -1308,6 +1331,7 @@ class BadgeExtractor(Tool):
         ttk.Button(bar, text="✔ Use this candidate's name", style="Accent.TButton", command=use_this).pack(side="left")
         ttk.Button(bar, text="📄 Open CV", command=lambda: self.open_candidate_cv(hits[active_idx[0]])).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="Copy", command=copy_row).pack(side="left", padx=6)
+        ttk.Button(bar, text="⚙ Sheets…", command=self.manage_sheets).pack(side="left")
         ttk.Button(bar, text="Close", command=top.destroy).pack(side="right")
         show_hit(0)
 
@@ -1597,8 +1621,13 @@ class BadgeExtractor(Tool):
         pending = sum(1 for it in self.items.values() if it.status == "pending")
         saved = sum(1 for it in self.items.values() if it.status == "saved")
         multi = sum(1 for it in self.items.values() if it.status == "pending" and B.has_ambiguous_matches(it.matches))
-        sheet_path, _, _, _ = self._effective_sheet()
-        sheet_lbl = Path(sheet_path).name if sheet_path else "none"
+        sources = self._effective_sheets()
+        if len(sources) > 1:
+            sheet_lbl = f"{len(sources)} sheets"
+        elif sources:
+            sheet_lbl = Path(sources[0].path).name
+        else:
+            sheet_lbl = "none"
         parts = [f"{pending} to review", f"{saved} saved"]
         if multi:
             parts.append(f"⚠ {multi} ambiguous")
