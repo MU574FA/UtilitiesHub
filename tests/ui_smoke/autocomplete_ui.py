@@ -244,7 +244,7 @@ check("reset puts the defaults back", svc.config("t.job").enabled and "Welder" i
 panel.select("visa.passport_no")
 check("sensitive boxes explain why they are never remembered", "Never remembered" in panel.learn_note._kw.get("text", ""), panel.learn_note._kw)
 panel.filter.set("nation"); 
-check("filter narrows the list", panel._shown == ["screenshot.nationality", "visa.nationality"], panel._shown)
+check("filter narrows the list", panel._shown == ["cv_sorter.nationality", "screenshot.nationality", "visa.nationality"], panel._shown)
 sel_before = len(svc._listeners)
 panel._destroy()
 check("closing the panel unsubscribes", len(svc._listeners) == sel_before - 1)

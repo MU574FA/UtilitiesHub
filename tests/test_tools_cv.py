@@ -162,8 +162,9 @@ def test_cv_sorter_review_buttons_label_and_phone_zero_strip(app, monkeypatch):
 
     dlg = tool.dialog
     assert dlg is not None and dlg.winfo_exists()
-    assert set(dlg.form.action_buttons) == {"name", "phone"}
+    assert set(dlg.form.action_buttons) == {"name", "nationality", "phone"}
     assert dlg.form.action_buttons["name"].cget("text") == "👤"
+    assert dlg.form.action_buttons["nationality"].cget("text") == "🌍"
     assert dlg.form.action_buttons["phone"].cget("text") == "💬"
 
     # Name check warning/status, "Open old CV", and required warnings sit directly below the last form field
