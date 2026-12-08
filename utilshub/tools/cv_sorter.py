@@ -18,7 +18,7 @@ from typing import Callable
 
 from ..core import ocr
 from ..core.badges import find_candidate_cvs
-from ..core.candidate_lookup import SheetSource, resolve_tool_sheet_sources
+from ..core.candidate_lookup import SheetSource, match_candidate_in_sources, resolve_tool_sheet_sources
 from ..core.cv_compare import CvSimilarity, StoredCvMatch, compare_cvs, sort_stored_matches
 from ..core.fields import (
     ExtractContext,
@@ -56,6 +56,7 @@ _ids = itertools.count(1)
 def default_cv_csv_columns() -> list[dict]:
     return [
         {"header": "Candidate Name", "value": "{name}", "enabled": True},
+        {"header": "Nationality", "value": "{nationality}", "enabled": True},
         {"header": "Phone", "value": "{phone}", "enabled": True},
         {"header": "Email", "value": "{email}", "enabled": True},
         {"header": "Job Title", "value": "{job_title}", "enabled": True},
@@ -433,6 +434,7 @@ class ReviewDialog(tk.Toplevel):
         row_actions = {
             "name": ("👤", self.show_candidate_info, "Candidate info"),
             "phone": ("💬", self.search_whatsapp, "Search on WhatsApp"),
+            "nationality": ("🌍", self.detect_nationality_now, "Detect nationality from CV text"),
         }
         self.form = FieldForm(self.form_host, self.app, self.tool.specs(), item.candidates,
                               self._refresh, row_actions=row_actions)
@@ -488,6 +490,40 @@ class ReviewDialog(tk.Toplevel):
             info(self, "Enter a valid phone number first.")
             return
         webbrowser.open(url)
+
+    def detect_nationality_now(self) -> None:
+        """Detect nationality from the CV text (with candidate sheet fallback) and populate the field."""
+        if not (self.item and self.form):
+            return
+        from ..core.nationality import detect_nationality_detailed, normalize_nationality
+
+        det = detect_nationality_detailed(self.item.text or "", include_weak=True)
+        nat = det["nationality"]
+        cands = list(det["candidates"])
+        source = det["source"]
+        if not nat:
+            name = self._first_field_value("name", "name")
+            sources = self.tool.candidate_sheet_sources()
+            if name and sources:
+                hits, _ = match_candidate_in_sources(sources, name=name, threshold=0.55, limit=3)
+                for h in hits:
+                    raw = h.field_map().get("nationality", "")
+                    if raw:
+                        nat = normalize_nationality(raw)
+                        if nat:
+                            cands = [nat]
+                            source = "candidate sheet"
+                            break
+        if nat:
+            self.form.assign("nationality", nat)
+            if "nationality" in self.form.boxes:
+                cur_vals = list(self.form.boxes["nationality"].cget("values") or [])
+                merged = list(dict.fromkeys([*cands, *cur_vals]))
+                self.form.boxes["nationality"].configure(values=merged)
+            self.item.candidates["nationality"] = list(dict.fromkeys([*cands, *(self.item.candidates.get("nationality") or [])]))
+            self.app.notify(f"Detected nationality: {nat} ({source})", "ok")
+        else:
+            info(self, "No nationality could be detected from this CV.")
 
     def copy(self, rec: dict, link: bool = False) -> None:
         fields = self.form.fields()
@@ -788,10 +824,10 @@ class CvSorter(Tool):
             Opt(p + "conflict", "number", "If the name already exists", "choice", section="Saving",
                 choices=[("number", "Add a number: name (2)"), ("overwrite", "Overwrite"), ("skip", "Skip")]),
             Opt(p + "name_template", "{name}", "New file name", "str", section="Saving",
-                help="Placeholders: {name} {email} {phone} {job_title} {company} {date} {original} ... plus filters {name|upper}"),
+                help="Placeholders: {name} {nationality} {email} {phone} {job_title} {company} {date} {original} ... plus filters {name|upper}"),
             Opt(p + "skip_folder", "", "Move skipped CVs to (optional)", "folder", section="Saving"),
             Opt(p + "folder_template", "", "Sub-folder inside the destination", "str", section="Saving",
-                help="Any field, e.g. {job_title} or {company}/{year}. Folders are created as needed; empty = none."),
+                help="Any field, e.g. {nationality} or {job_title} or {company}/{year}. Folders are created as needed; empty = none."),
             Opt(p + "copy_format", "", "After saving, copy to the clipboard using format", "str", section="Saving",
                 help="Name of one of the clipboard formats below (empty = off)"),
             Opt(p + "preview_position", "right", "Preview position", "choice", section="Review window",
@@ -808,6 +844,8 @@ class CvSorter(Tool):
                 section="Candidate info"),
             Opt(p + "info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
                 section="Candidate info"),
+            Opt(p + "detect_nationality", True, "Detect nationality automatically", "bool", section="Fields",
+                help="Automatically extract candidate nationality from CVs even if not added manually to the fields list."),
             Opt(p + "fields", default_cv_fields(), "Fields to extract", "record", editor="fields", section="Fields",
                 help="Toggle, reorder, set how necessary each field is, add your own keyword / regex fields."),
             Opt(p + "clipboard", [{"name": "Spreadsheet row", "template": r"{name}\t{email}\t{phone}\t{job_title}\t{company}"}],
@@ -836,7 +874,11 @@ class CvSorter(Tool):
 
     # ------------------------------------------------------------------ helpers
     def specs(self) -> list[FieldSpec]:
-        return parse_specs(self.get("fields") or [])
+        specs = parse_specs(self.get("fields") or [])
+        if self.settings.get_bool("cv_sorter.detect_nationality", True):
+            if not any(s.key == "nationality" or s.kind == "nationality" for s in specs):
+                specs.append(FieldSpec("nationality", "Nationality", "nationality", multiple=False))
+        return specs
 
     def candidate_sheet_sources(self) -> list[SheetSource]:
         """Return configured/fallback candidate `SheetSource`s."""
@@ -1200,6 +1242,9 @@ class CvSorter(Tool):
             self.log(f"{it.path.name}: skipped (name already exists)", "warn")
         else:
             it.status, it.saved_as = "saved", target.name
+            for k, v in fields.items():
+                if v:
+                    it.candidates[k] = list(v)
             row = {k: ", ".join(v) for k, v in fields.items()}
             row["auto"] = "yes" if it.auto else ""
             self.history.append(row, "saved", it.path.name, target.name)
@@ -1433,7 +1478,7 @@ class CvSorter(Tool):
         ttk.Button(dest_frame, text="Open", command=_open_dest, style="Tiny.TButton").grid(row=0, column=2, padx=(4, 0))
         dest_frame.grid(row=1, column=1, sticky="ew", pady=2)
         Tooltip(dest_entry, "Supports {placeholders}  e.g.  C:/Archive/{interviewer}/{name}\n"
-                            "Available: {name} {email} {phone} {job_title} {company} {date} {year} {month} {interviewer} …\n"
+                            "Available: {name} {nationality} {email} {phone} {job_title} {company} {date} {year} {month} {interviewer} …\n"
                             "Filters: {name|upper}  {name|slug}  {name|first}  etc.\n"
                             "Empty = a 'Sorted' folder inside the watched folder")
         self.vars["dest_folder"] = dest_var
@@ -1455,10 +1500,15 @@ class CvSorter(Tool):
         b_csv = ttk.Button(bar, text="📊 Open CSV", command=self.open_csv)
         b_csv.pack(side="right", padx=(0, 4))
         Tooltip(b_csv, "Open the configured output CSV file in Excel / default app")
+        self.nat_var = tk.StringVar(value="All nationalities")
+        self.nat_box = ttk.Combobox(bar, textvariable=self.nat_var, state="readonly", width=16, values=["All nationalities"])
+        self.nat_box.pack(side="right", padx=(0, 4))
+        self.nat_box.bind("<<ComboboxSelected>>", lambda e: self._refresh_table())
         self.summary = ttk.Label(bar, style="Muted.TLabel")
         self.summary.pack(side="right", padx=6)
-        self.table = DataTable(parent, [("file", "File", 220, "w"), ("name", "Name", 160, "w"), ("status", "Status", 85, "w"),
-                                        ("notes", "Notes", 260, "w")], height=10, searchable=True,
+        self.table = DataTable(parent, [("file", "File", 200, "w"), ("name", "Name", 150, "w"),
+                                        ("nationality", "Nationality", 110, "w"), ("status", "Status", 85, "w"),
+                                        ("notes", "Notes", 240, "w")], height=10, searchable=True,
                                on_double=lambda iid: self.open_review(self.items[iid]), stretch="notes")
         self.table.pack(fill="both", expand=True, pady=(4, 0))
         self.table.tree.bind("<Return>", lambda e: self._each_selected(lambda i: self.open_review(i), 1))
@@ -1480,6 +1530,7 @@ class CvSorter(Tool):
                                                       menu.tk_popup(e.x_root, e.y_root)))
         for it in self.items.values():
             self._add_row(it)
+        self._refresh_nat_filter()
         self._refresh_status()
 
     def _each_selected(self, fn, limit: int = 0) -> None:
@@ -1502,16 +1553,53 @@ class CvSorter(Tool):
 
     def _row(self, it: Item) -> dict:
         name = (it.candidates.get("name") or [""])[0]
+        nat = (it.candidates.get("nationality") or [""])[0]
         notes = f"→ {it.saved_as}" if it.saved_as else "; ".join(it.problems)
-        return {"file": it.path.name, "name": name, "status": ("auto-saved" if it.auto and it.status == "saved" else it.status),
+        return {"file": it.path.name, "name": name, "nationality": nat,
+                "status": ("auto-saved" if it.auto and it.status == "saved" else it.status),
                 "notes": notes}
 
+    def _matches_nat_filter(self, it: Item) -> bool:
+        if not hasattr(self, "nat_var"):
+            return True
+        sel = self.nat_var.get()
+        if not sel or sel == "All nationalities":
+            return True
+        nat = (it.candidates.get("nationality") or [""])[0]
+        return nat == sel
+
+    def _refresh_nat_filter(self) -> None:
+        if not (self.built and hasattr(self, "nat_box")):
+            return
+        nats = sorted({(it.candidates.get("nationality") or [""])[0] for it in self.items.values()} - {""}, key=str.lower)
+        vals = ["All nationalities"] + nats
+        self.nat_box.configure(values=vals)
+        if self.nat_var.get() not in vals:
+            self.nat_var.set("All nationalities")
+
+    def _refresh_table(self) -> None:
+        if not self.built:
+            return
+        self.table.clear()
+        for it in self.items.values():
+            if self._matches_nat_filter(it):
+                self.table.add(self._row(it), iid=it.iid, tags=(it.status,))
+
     def _add_row(self, it: Item) -> None:
-        self.table.add(self._row(it), iid=it.iid, tags=(it.status,))
+        self._refresh_nat_filter()
+        if self._matches_nat_filter(it):
+            self.table.add(self._row(it), iid=it.iid, tags=(it.status,))
 
     def _update_row(self, it: Item) -> None:
         if self.built and it.iid in self.items:
-            self.table.update_row(it.iid, self._row(it), (it.status,))
+            self._refresh_nat_filter()
+            if self.table.tree.exists(it.iid):
+                if self._matches_nat_filter(it):
+                    self.table.update_row(it.iid, self._row(it), (it.status,))
+                else:
+                    self.table.remove([it.iid])
+            elif self._matches_nat_filter(it):
+                self.table.add(self._row(it), iid=it.iid, tags=(it.status,))
 
     def _refresh_status(self) -> None:
         if self.built:

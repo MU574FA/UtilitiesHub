@@ -34,16 +34,18 @@ _log = __import__("logging").getLogger(__name__)
 log = logging.getLogger(__name__)
 
 # key, heading, width, anchor
-COLUMNS = [("lvl", "●", 36, "center"), ("name", "Name", 170, "w"), ("days", "Days left", 70, "e"),
-           ("deadline", "Deadline", 95, "w"), ("todo", "To do", 190, "w"), ("ticket", "Ticket", 120, "w"),
-           ("flight", "Flight", 90, "w"), ("last", "Last contact", 100, "w"), ("next", "Next follow-up", 105, "w"),
-           ("phone", "Phone", 115, "w"), ("passport", "Passport", 100, "w"), ("position", "Position", 110, "w"),
-           ("group", "Group", 90, "w"), ("issued", "Visa issued", 95, "w"), ("status", "Status", 120, "w")]
-DEFAULT_COLUMNS = ["lvl", "name", "days", "deadline", "todo", "ticket", "last", "next", "phone"]
+COLUMNS = [("lvl", "●", 36, "center"), ("name", "Name", 170, "w"), ("nationality", "Nationality", 110, "w"),
+           ("days", "Days left", 70, "e"), ("deadline", "Deadline", 95, "w"), ("todo", "To do", 190, "w"),
+           ("ticket", "Ticket", 120, "w"), ("flight", "Flight", 90, "w"), ("last", "Last contact", 100, "w"),
+           ("next", "Next follow-up", 105, "w"), ("phone", "Phone", 115, "w"), ("passport", "Passport", 100, "w"),
+           ("position", "Position", 110, "w"), ("group", "Group", 90, "w"), ("issued", "Visa issued", 95, "w"),
+           ("status", "Status", 120, "w")]
+DEFAULT_COLUMNS = ["lvl", "name", "nationality", "days", "deadline", "todo", "ticket", "last", "next", "phone"]
 CHIPS = {"active": "Waiting", "todo": "📞 To do today", "overdue": "🔴 Overdue", "d7": "🔴 Critical", "d14": "🟠 Urgent",
          "d30": "🟡 Soon", "noticket": "🎫 No ticket", "closed": "📁 Closed", "all": "Everyone"}
 TABS = [("details", "Details"), ("follow", "Follow-ups & messages"), ("docs", "Documents")]
 ALL_GROUPS = "All groups"
+ALL_NATIONALITIES = "All nationalities"
 
 
 class VisaTracker(Tool):
@@ -331,6 +333,7 @@ class VisaTracker(Tool):
                            ("Copy a status summary for e-mail", self.copy_summary)):
             export.add_command(label=label, command=cmd)
         for label, cmd in (("Choose columns…", self.columns_menu), ("Message templates…", self.edit_templates),
+                           ("🌍 Detect missing nationalities", lambda: self.detect_nationality(missing_only=True)),
                            (None, None), ("Back up now", self.backup_now), ("Restore from a backup…", self.restore_backup),
                            ("Open the data folder", lambda: open_path(self.store.folder)), (None, None),
                            ("Settings…", lambda: self.app.open_settings(self.id))):
@@ -375,6 +378,10 @@ class VisaTracker(Tool):
         self.group_box = ttk.Combobox(self.chip_bar, textvariable=self.group_var, state="readonly", width=15, values=[ALL_GROUPS])
         self.group_box.pack(side="right")
         self.group_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.nat_var = tk.StringVar(value=ALL_NATIONALITIES)
+        self.nat_box = ttk.Combobox(self.chip_bar, textvariable=self.nat_var, state="readonly", width=16, values=[ALL_NATIONALITIES])
+        self.nat_box.pack(side="right", padx=(0, 4))
+        self.nat_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
 
         # -- main split: list (left) | detail panel (right) ----------------------------------------
         paned = ttk.PanedWindow(parent, orient="horizontal")
@@ -476,7 +483,8 @@ class VisaTracker(Tool):
             lc = "today" if k == 0 else f"{k} day{'s' if k != 1 else ''} ago"
         elif p.status == "active":
             lc = "never"
-        row = {"lvl": V.LEVEL_ICON.get(lvl, ""), "name": p.name, "days": "" if (n is None or p.status != "active") else n,
+        row = {"lvl": V.LEVEL_ICON.get(lvl, ""), "name": p.name, "nationality": p.nationality,
+               "days": "" if (n is None or p.status != "active") else n,
                "deadline": self.fmt(V.deadline_of(p, pol)), "todo": "; ".join(V.todo(p, today, pol)),
                "ticket": visa_io.label_of(V.TICKET_STATES, p.ticket_status), "flight": self.fmt(V.to_date(p.flight_date)),
                "last": lc, "next": nxt, "phone": p.phone, "passport": p.passport_no, "position": p.position,
@@ -495,11 +503,18 @@ class VisaTracker(Tool):
         if self.group_var.get() not in groups:
             self.group_var.set(ALL_GROUPS)
         group = self.group_var.get()
+        nats = [ALL_NATIONALITIES] + st.nationalities()
+        self.nat_box.configure(values=nats)
+        if self.nat_var.get() not in nats:
+            self.nat_var.set(ALL_NATIONALITIES)
+        nat = self.nat_var.get()
         counts = V.counts(people, today, pol)
         for key, label in CHIPS.items():
             n = counts.get(key, 0)
             self.chips[key].configure(text=f"{label} {n}", style="SideSel.TButton" if key == self.filter else "Flat.TButton")
-        shown = [p for p in people if V.matches_filter(p, self.filter, today, pol) and (group == ALL_GROUPS or p.group == group)]
+        shown = [p for p in people if V.matches_filter(p, self.filter, today, pol)
+                 and (group == ALL_GROUPS or p.group == group)
+                 and (nat == ALL_NATIONALITIES or p.nationality == nat)]
         shown.sort(key=lambda q: V.priority(q, today, pol))
         self.table.clear()
         for p in shown:
@@ -668,6 +683,8 @@ class VisaTracker(Tool):
         if p.passport_no:
             ttk.Button(tools, text="Copy passport no.", style="Tiny.TButton",
                        command=lambda: copy_to_clipboard(self.frame, p.passport_no)).pack(side="left", padx=1)
+        ttk.Button(tools, text="🌍 Detect nationality", style="Tiny.TButton",
+                   command=lambda pid=p.id: self.detect_nationality(ids=[pid])).pack(side="left", padx=1)
         if p.status == "active":
             ttk.Button(tools, text="Cancelled", style="Tiny.TButton", command=lambda: self.close_person("cancelled")).pack(side="right", padx=1)
             ttk.Button(tools, text="Visa missed", style="Tiny.TButton", command=lambda: self.close_person("missed")).pack(side="right", padx=1)
@@ -966,6 +983,8 @@ class VisaTracker(Tool):
         def apply(p: V.Person) -> None:
             if kind == "ticket" and p.ticket_status in ("none", "requested"):
                 p.ticket_status = "booked"
+            if res.nationality and not p.nationality.strip():
+                p.nationality = res.nationality
             if res.apply_dates:
                 if kind == "visa":
                     if res.dates.get("issue"):
@@ -976,8 +995,60 @@ class VisaTracker(Tool):
                     p.flight_date = V.iso(res.dates["flight"])
 
         p = self.store.get(pid)
-        if p and (kind == "ticket" or res.apply_dates):
+        if p and (kind == "ticket" or res.apply_dates or res.nationality):
             self.store.edit_many([pid], apply, "Update from the stored page")
+
+    def detect_nationality(self, missing_only: bool = False, ids: list[str] | None = None) -> None:
+        """Detect nationalities from stored documents, candidate sheets, or notes in a background job."""
+        st = self.ensure_store()
+        if not st:
+            return
+        if ids is not None:
+            targets = [st.get(i) for i in ids if st.get(i)]
+        elif missing_only:
+            targets = [p for p in st.all() if not p.nationality.strip()]
+        else:
+            targets = self._people() or [p for p in st.all() if not p.nationality.strip()]
+        if not targets:
+            self.app.notify("Everyone already has a nationality set." if missing_only else "Select a person first.")
+            return
+
+        from ..core import ocr as ocr_core
+        cfg = ocr_core.OcrConfig.from_settings(self.settings)
+        sources = self.candidate_sheet_sources()
+        overwrite = not missing_only and bool(ids or self._people())
+
+        def work(_job):
+            found: dict[str, tuple[str, str]] = {}
+            for p in targets:
+                if not overwrite and p.nationality.strip():
+                    continue
+                res = V.detect_person_nationality(p, st, ocr_cfg=cfg, sheet_sources=sources)
+                if res["nationality"]:
+                    found[p.id] = (res["nationality"], res["source"])
+            return found
+
+        def done(found: dict[str, tuple[str, str]]) -> None:
+            if not found:
+                self.app.notify("No nationalities could be detected from stored docs, candidate sheets, or notes.", "warn")
+                return
+            updates = {pid: nat for pid, (nat, _src) in found.items()}
+
+            def apply(person: V.Person) -> None:
+                if person.id in updates:
+                    person.nationality = updates[person.id]
+
+            st.edit_many(list(updates.keys()), apply, "Detect nationalities")
+            if len(found) == 1:
+                pid, (nat, src) = next(iter(found.items()))
+                name = st.get(pid).name if st.get(pid) else ""
+                self.app.notify(f"{name}: detected {nat} ({src})", "ok")
+            else:
+                self.app.notify(f"Detected nationality for {len(found)} of {len(targets)} people.", "ok")
+
+        self.app.jobs.submit(work, "Detecting nationalities", tool=self.id, on_done=done,
+                             on_error=lambda m: error(self.frame, f"Nationality detection failed: {m}"),
+                             serial_key="visa.nationality")
 
     def _doc(self) -> dict | None:
         p = self.store.get(self.shown_id)
@@ -1233,6 +1304,7 @@ class VisaTracker(Tool):
         m.add_command(label="✉ E-mail…", command=self.send_email)
         m.add_separator()
         m.add_command(label="👤 Candidate info…", command=self.show_candidate_info)
+        m.add_command(label="🌍 Detect nationality", command=lambda: self.detect_nationality())
         m.add_command(label="⏰ Snooze…", command=lambda: self.snooze_menu(self.table.tree))
         m.add_command(label="🎫 Ticket sent", command=lambda: self.set_ticket("sent"))
         m.add_command(label="🎫 Ticket booked", command=lambda: self.set_ticket("booked"))
@@ -1263,6 +1335,7 @@ class VisaTracker(Tool):
                Command("visa.import_pdf", "Visa Tracker: import visas from a PDF", self.import_visa_pdf, t, "extract evisa pdf"),
                Command("visa.import", "Visa Tracker: import people from Excel / CSV", self.import_file, t, "spreadsheet"),
                Command("visa.candidate_info", "Visa Tracker: show candidate info from sheet", self.show_candidate_info, t, "lookup sheet"),
+               Command("visa.detect_nationality", "Visa Tracker: detect missing nationalities", lambda: self.detect_nationality(missing_only=True), t, "nationality country passport"),
                Command("visa.todo", "Visa Tracker: show who to contact today", lambda: (self.app.show_tool(self.id), self.set_filter("todo")), t, "follow up"),
                Command("visa.critical", "Visa Tracker: show critical visas", lambda: (self.app.show_tool(self.id), self.set_filter("d7")), t, "urgent expiring"),
                Command("visa.export", "Visa Tracker: export the list", self.export_people, t, "excel csv", "Ctrl+E"),

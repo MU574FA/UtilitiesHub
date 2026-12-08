@@ -1,9 +1,12 @@
 """The application shell: window, navigation, menus, status bar, tools, automation, logging."""
 from __future__ import annotations
 
+import argparse
 import importlib
 import logging
 import logging.handlers
+import subprocess
+import sys
 import tkinter as tk
 from collections import deque
 from datetime import datetime
@@ -87,6 +90,8 @@ class App:
         self._nav_after = None
         self._alt_keys: list[str] = []
         self.extra_commands: list[Command] = []
+        self._managed_by_supervisor: bool = False
+        self._switch_to: str | None = None
         for cls in self.tool_classes:
             try:
                 self.tools[cls.id] = cls(self)
@@ -315,10 +320,15 @@ class App:
             b.bind("<Button-3>", lambda e, i=t.id: self._nav_menu(e, i))
             self._nav_buttons[t.id] = b
         sb = ttk.Button(self.nav, text="⚙" if compact or tabs else "⚙  Settings", style="Side.TButton", command=self.open_settings)
+        wb = ttk.Button(self.nav, text="🌐" if compact or tabs else "🌐 Web UI", style="Side.TButton", command=self.switch_to_web)
+        tip(wb, "Switch to Web UI (browser)")
+        self._web_btn = wb
         if tabs:
             sb.pack(side="right")
+            wb.pack(side="right", padx=(0, 4))
         else:
             sb.pack(side="bottom", fill="x", pady=(0, 6))
+            wb.pack(side="bottom", fill="x", pady=(0, 2))
         if self.current and self.current.id in self._nav_buttons:
             self._nav_buttons[self.current.id].configure(style="SideSel.TButton")
 
@@ -411,6 +421,8 @@ class App:
         v.add_command(label="Toggle status bar", command=lambda: self.settings.set("window.show_statusbar", not self.settings.get_bool("window.show_statusbar", True)))
         v.add_command(label="Toggle sidebar / tabs", command=lambda: self.settings.set("window.nav_style", "tabs" if self.settings.get("window.nav_style") == "sidebar" else "sidebar"))
         v.add_command(label="Toggle full screen", accelerator="F11", command=self.toggle_fullscreen)
+        v.add_separator()
+        v.add_command(label="Switch to Web UI", command=self.switch_to_web)
         m.add_cascade(label="View", menu=v)
         t = tk.Menu(m, tearoff=False)
         for tool in self.visible_tools():
@@ -477,6 +489,8 @@ class App:
                             "suggestions shortcuts typing keywords"))
         cmds.append(Command("tools.customize", "Customize tools: order, hide, show", lambda: self.open_settings("home"),
                             "App", "rearrange sidebar home"))
+        cmds.append(Command("ui.web", "Switch to Web UI (browser)", self.switch_to_web,
+                            "App", "web browser ui switch toggle"))
         for t in self.sorted_tools():
             cmds.append(Command(f"go.{t.id}", f"Go to {t.title}", lambda i=t.id: self.show_tool(i), "Navigate", t.description))
         for t in self.hidden_tools():
@@ -571,10 +585,15 @@ class App:
         if self.settings.get_bool("auto.start_watchers", True):
             self.start_all_auto()
 
-    # ------------------------------------------------------------------ exit
+    # ------------------------------------------------------------------ exit & UI switch
+    def switch_to_web(self) -> None:
+        self._switch_to = "web"
+        self.quit()
+
     def quit(self) -> None:
         if self.jobs.active() and self.settings.get_bool("window.confirm_exit", True):
             if not confirm(self.root, "Work is still running. Quit anyway?"):
+                self._switch_to = None
                 return
         if self.settings.get_bool("window.remember_geometry", True) and self.root.state() == "normal":
             self.settings.set("window.geometry", self.root.geometry())
@@ -590,8 +609,57 @@ class App:
 
     def run(self) -> None:
         self.root.mainloop()
+        if self._switch_to == "web" and not self._managed_by_supervisor:
+            subprocess.Popen([sys.executable, "-m", "utilshub", "--ui", "web"])
 
 
-def main() -> None:
-    App().run()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="utilshub", description=f"{APP_NAME} launcher")
+    parser.add_argument(
+        "--ui",
+        choices=("web", "classic"),
+        default="web",
+        help="UI mode to launch (default: web)",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host address for the local Web UI server (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Port for the local Web UI server (default: 0 for ephemeral)",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Do not automatically open the browser in web mode",
+    )
+    return parser.parse_args(argv)
+
+
+def run_classic_mode() -> str | None:
+    app = App()
+    app._managed_by_supervisor = True
+    app.run()
+    return app._switch_to
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    mode: str | None = args.ui
+    while mode in ("web", "classic"):
+        if mode == "web":
+            from .web.server import run_web_mode
+            mode = run_web_mode(
+                host=args.host,
+                port=args.port,
+                open_browser=(not args.no_browser),
+            )
+        else:
+            mode = run_classic_mode()
+    return 0
 

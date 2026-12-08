@@ -35,7 +35,7 @@ from .textutil import slugify, unique
 log = logging.getLogger(__name__)
 
 BUILTIN_KINDS = {"name": "Full name", "email": "Email", "phone": "Phone",
-                 "job_title": "Job title", "company": "Company"}
+                 "job_title": "Job title", "company": "Company", "nationality": "Nationality"}
 RULE_KINDS = {"keywords": "Keywords", "regex": "Regex", "label": "After label", "builtin": "Detector"}
 OTHER_KINDS = {"today": "Today's date", "manual": "Manual (typed)", "map": "Mapped from another field"}
 AI_KINDS = {"ai": "AI-described (plain words)"}
@@ -367,6 +367,15 @@ class CompanyExtractor(FieldExtractor):
         return ""
 
 
+@builtin("nationality")
+class NationalityExtractor(FieldExtractor):
+    """Detect candidate nationality from MRZ, explicit labels, phrases, or document text cues."""
+
+    def extract(self, doc: Document) -> list[str]:
+        from .nationality import detect_nationalities
+        return detect_nationalities(doc.text, include_weak=True)
+
+
 class RuleFieldExtractor(FieldExtractor):
     """keywords / regex / label / builtin detector - all through the shared Rule engine."""
 
@@ -481,8 +490,9 @@ def make_extractor(spec: FieldSpec, ctx: ExtractContext) -> FieldExtractor:
 # --------------------------------------------------------------------------- orchestration
 # --------------------------------------------------------------------------- AI helpers
 _AI_HINTS = {"name": "the person's own full name", "email": "e-mail address", "phone": "phone number",
-             "job_title": "current or most recent job title", "company": "current or most recent employer"}
-_SINGLE_KINDS = {"name", "job_title", "company"}
+             "job_title": "current or most recent job title", "company": "current or most recent employer",
+             "nationality": "the person's nationality"}
+_SINGLE_KINDS = {"name", "job_title", "company", "nationality"}
 _EMAIL_FULL = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)+")
 
 
@@ -687,6 +697,7 @@ def default_cv_fields() -> list[dict]:
         FieldSpec("name", "Full name", "name", level="required"),
         FieldSpec("email", "Email", "email", level="recommended"),
         FieldSpec("phone", "Phone", "phone", level="recommended"),
+        FieldSpec("nationality", "Nationality", "nationality", multiple=False),
         FieldSpec("job_title", "Job title", "job_title"),
         FieldSpec("company", "Company", "company"),
         FieldSpec("interviewer", "Interviewer", "map", source="job_title", fuzzy=True, multiple=False,
@@ -711,9 +722,7 @@ def default_screenshot_fields() -> list[dict]:
         FieldSpec("email", "Email", "email"),
         FieldSpec("iban", "IBAN", "builtin", pattern="iban", enabled=False, ignore_case=False),
         FieldSpec("notes", "Notes", "manual", enabled=False),
-        FieldSpec("nationality", "Nationality", "keywords", enabled=False, multiple=False,
-                  pattern="Iraqi = iraq\nIndian = india\nEgyptian = egypt\nPakistani = pakistan\n"
-                          "Bangladeshi = bangladesh\nNepali = nepal"),
+        FieldSpec("nationality", "Nationality", "nationality", enabled=False, multiple=False),
         FieldSpec("gender", "Gender", "keywords", enabled=False, multiple=False, pattern="Male, Female"),
         FieldSpec("age", "Age", "regex", enabled=False, multiple=False, pattern=r"\bage\s*[:\-]?\s*(\d{2})\b"),
         FieldSpec("experience", "Experience (yrs)", "regex", enabled=False, multiple=False,

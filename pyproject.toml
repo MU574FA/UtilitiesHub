@@ -37,6 +37,14 @@ utilshub = "utilshub.app:main"
 [tool.setuptools.packages.find]
 include = ["utilshub*"]          # tests/, legacy/, assets/ and data/ are not part of the installed package
 
+[tool.setuptools.package-data]
+utilshub = [
+    "web/static/*",
+    "web/static/css/*",
+    "web/static/js/*",
+    "web/static/js/**/*",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]

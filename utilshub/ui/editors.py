@@ -30,6 +30,7 @@ def _field_library():
                          pattern=rule.pattern, ignore_case=rule.ignore_case, multiple=rule.multiple)
         out.append((group, rule.label, spec.to_dict()))
     out.append(("Built-in smart", "Full name", FieldSpec("name", "Full name", "name", level="required").to_dict()))
+    out.append(("Built-in smart", "Nationality", FieldSpec("nationality", "Nationality", "nationality", multiple=False).to_dict()))
     out.append(("Built-in smart", "Job title", FieldSpec("job_title", "Job title", "job_title").to_dict()))
     out.append(("Built-in smart", "Company", FieldSpec("company", "Company", "company").to_dict()))
     out.append(("AI (needs Ollama, Settings > AI)", "Described in plain words",
@@ -233,6 +234,7 @@ def _csv_library():
         ("Candidate details", "Email", {"header": "Email", "value": "{email}", "enabled": True}),
         ("Candidate details", "Job title", {"header": "Job Title", "value": "{job_title}", "enabled": True}),
         ("Candidate details", "Company", {"header": "Company", "value": "{company}", "enabled": True}),
+        ("Candidate details", "Nationality", {"header": "Nationality", "value": "{nationality}", "enabled": True}),
         ("Interview & Review", "Interviewer", {"header": "Interviewer", "value": "{interviewer}", "enabled": True}),
         ("Interview & Review", "Interview date", {"header": "Date", "value": "{date}", "enabled": True}),
         ("Interview & Review", "Review status", {"header": "Status", "value": "{status}", "enabled": True}),

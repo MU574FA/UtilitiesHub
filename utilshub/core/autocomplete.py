@@ -732,6 +732,8 @@ AUTOCOMPLETE_STATE = [
 ]
 
 # --------------------------------------------------------------------------- built-in fields
+from .nationality import KNOWN_NATIONALITIES
+
 JOB_TITLES = [
     "Accountant", "Administrator", "Architect", "Assistant Manager", "Barista", "Bricklayer", "Business Analyst", "Cashier",
     "Chef", "Cleaner", "Cook", "Customer Service Agent", "Data Analyst", "Designer", "Doctor", "Driver", "Electrician",
@@ -739,11 +741,7 @@ JOB_TITLES = [
     "IT Support", "Labourer", "Mechanic", "Nurse", "Office Manager", "Operator", "Painter", "Plumber", "Project Manager",
     "Receptionist", "Sales Representative", "Security Guard", "Site Engineer", "Software Developer", "Storekeeper",
     "Supervisor", "Technician", "Translator", "Warehouse Operator", "Waiter", "Welder"]
-NATIONALITIES = [
-    "Afghan", "American", "Bangladeshi", "British", "Chinese", "Egyptian", "Ethiopian", "Filipino", "Ghanaian", "Indian",
-    "Indonesian", "Iranian", "Iraqi", "Jordanian", "Kenyan", "Lebanese", "Malaysian", "Moroccan", "Nepalese", "Nigerian",
-    "Pakistani", "Palestinian", "Russian", "Saudi", "Sri Lankan", "Sudanese", "Syrian", "Tunisian", "Turkish", "Ugandan",
-    "Ukrainian", "Vietnamese", "Yemeni"]
+NATIONALITIES = list(KNOWN_NATIONALITIES)
 EMAIL_SHORTCUTS = {"@g": "@gmail.com", "@o": "@outlook.com", "@h": "@hotmail.com", "@y": "@yahoo.com", "@i": "@icloud.com"}
 NOTE_SHORTCUTS = {"nr": "No response", "na": "No answer, will try again tomorrow", "cb": "Asked to call back later",
                   "wa": "Sent a WhatsApp message", "ok": "Confirmed, no problems", "vm": "Left a voicemail",
@@ -771,6 +769,7 @@ def builtin_fields() -> list[FieldDef]:
         FieldDef("visa.log_note", "Contact log: note", visa, mode="text", shortcuts=dict(NOTE_SHORTCUTS)),
         FieldDef("docpacker.name", "Cover page: full name", dp),
         FieldDef("docpacker.phone", "Cover page: phone / WhatsApp", dp, sensitive=True, default_enabled=False),
+        FieldDef("cv_sorter.nationality", "CV Sorter: nationality", "CV Sorter", keywords=list(NATIONALITIES)),
         FieldDef("workflows.name", "Workflow: name", "Workflows"),
         FieldDef("workflows.description", "Workflow: what it is for", "Workflows", mode="text"),
         FieldDef("workflows.param", "Workflow: text settings of a brick (rename pattern, message ...)", "Workflows",

@@ -277,6 +277,7 @@ class PersonDialog:
         bar.pack(side="bottom", fill="x", pady=(8, 0))
         self.scan_btn = ttk.Button(bar, text="📷 Fill from passport scan…", command=self.fill_from_passport)
         self.scan_btn.pack(side="left")
+        ttk.Button(bar, text="🌍 Detect nationality…", command=self.detect_nationality).pack(side="left", padx=6)
         ttk.Button(bar, text="👤 Candidate info", command=self.show_candidate_info).pack(side="left", padx=6)
         ttk.Button(bar, text="Save  (Ctrl+Enter)", style="Accent.TButton", command=lambda: self.save()).pack(side="right")
         if self.is_new:
@@ -473,6 +474,7 @@ class PersonDialog:
     def fill_from_passport(self) -> None:
         from ..core import ocr
         from ..core.mrz import passport_summary
+        from ..core.nationality import normalize_nationality
         from ..core.readers import ReadOptions, read_document, supported_extensions
         exts = " ".join(f"*{e}" for e in supported_extensions())
         path = filedialog.askopenfilename(title="Passport scan or photo", initialdir=self.tool.input_dir(),
@@ -496,7 +498,8 @@ class PersonDialog:
             if full and not self.vars["name"].get().strip():
                 self.vars["name"].set(full)
                 filled.append("name")
-            for key, val in (("passport_no", rec.get("number")), ("nationality", rec.get("country"))):
+            nat = rec.get("nationality") or normalize_nationality(rec.get("country") or "")
+            for key, val in (("passport_no", rec.get("number")), ("nationality", nat)):
                 if val and not self.vars[key].get().strip():
                     self.vars[key].set(val)
                     filled.append(key.replace("_", " "))
@@ -511,6 +514,51 @@ class PersonDialog:
 
         self.app.jobs.submit(work, "Reading passport", tool=self.tool.id, on_done=done,
                              on_error=lambda m: error(self.win, f"Reading failed: {m}"), serial_key="visa.passport")
+
+    def detect_nationality(self) -> None:
+        """Detect nationality from stored docs / candidate sheet, or prompt for a passport/visa/CV file."""
+        from ..core import ocr
+        from ..core.nationality import detect_nationality_detailed
+        from ..core.readers import ReadOptions, read_document, supported_extensions
+
+        cfg = ocr.OcrConfig.from_settings(self.app.settings)
+        cfg.mrz = True
+        sources = self.tool.candidate_sheet_sources() if hasattr(self.tool, "candidate_sheet_sources") else []
+
+        # If editing an existing person (or name/passport entered), check stored docs, sheets & notes first
+        if not self.is_new or self.vars["name"].get().strip() or self.vars["passport_no"].get().strip():
+            probe = copy.deepcopy(self.person)
+            probe.name = self.vars["name"].get().strip()
+            probe.passport_no = self.vars["passport_no"].get().strip()
+            probe.notes = self.notes.get("1.0", "end").strip()
+            res = V.detect_person_nationality(probe, self.tool.store, ocr_cfg=cfg, sheet_sources=sources)
+            if res["nationality"]:
+                self.vars["nationality"].set(res["nationality"])
+                self.app.notify(f"Detected nationality: {res['nationality']} ({res['source']})", "ok")
+                return
+
+        exts = " ".join(f"*{e}" for e in supported_extensions())
+        path = filedialog.askopenfilename(title="Choose passport, visa, or CV file", initialdir=self.tool.input_dir(),
+                                          filetypes=[("Documents & Images", exts), ("All", "*.*")], parent=self.win)
+        if not path:
+            return
+
+        def work(_job):
+            doc = read_document(path, cfg, ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=True, deskew=cfg.deskew))
+            return detect_nationality_detailed(doc.text, include_weak=True), doc.error
+
+        def done(result):
+            det, err = result
+            if not self.win.winfo_exists():
+                return
+            if det["nationality"]:
+                self.vars["nationality"].set(det["nationality"])
+                self.app.notify(f"Detected nationality: {det['nationality']} ({det['source']})", "ok")
+            else:
+                info(self.win, "No nationality could be detected from that file." + (f"\n\n{err}" if err else ""))
+
+        self.app.jobs.submit(work, "Detecting nationality", tool=self.tool.id, on_done=done,
+                             on_error=lambda m: error(self.win, f"Detection failed: {m}"), serial_key="visa.nat")
 
     def save(self, again: bool = False) -> None:
         p, errors = self._collect()
@@ -629,6 +677,7 @@ class PickResult:
     rotations: dict[int, int] = field(default_factory=dict)
     dates: dict = field(default_factory=dict)         # {"issue": date, "expiry": date} / {"flight": date}
     apply_dates: bool = False
+    nationality: str = ""
 
 
 class PagePreview(ttk.Frame):
@@ -760,6 +809,7 @@ class PagePicker:
         self.sel_lbl.pack(anchor="w")
         self.date_fields: dict[str, DateField] = {}
         self.apply_var = tk.BooleanVar(value=False)
+        self._detected_nationality = ""
         if kind in ("visa", "ticket"):
             drow = ttk.Frame(bottom)
             drow.pack(fill="x", pady=4)
@@ -864,15 +914,18 @@ class PagePicker:
         self.sel_lbl.configure(text=("Selected: page " if len(pages) == 1 else "Selected: pages ")
                                + ", ".join(str(p + 1) for p in pages[:12]) + (" …" if len(pages) > 12 else ""))
         self.preview.show(self.source, pages[0], items[0].rotation)
-        if self.date_fields and pages[0] < len(self.texts):
-            found = visa_files.suggest_dates(self.texts[pages[0]], self.kind, self.tool.today())
-            filled = False
-            for key, f in self.date_fields.items():
-                f.set(found.get(key))
-                filled = filled or bool(found.get(key))
-            if filled:
-                current = V.to_date(self.person.visa_issue if self.kind == "visa" else self.person.flight_date)
-                self.apply_var.set(current is None)           # a person without dates gets them filled in
+        if pages[0] < len(self.texts):
+            if self.kind in ("visa", "passport"):
+                self._detected_nationality = visa_files.detect_page_nationality(self.texts[pages[0]])
+            if self.date_fields:
+                found = visa_files.suggest_dates(self.texts[pages[0]], self.kind, self.tool.today())
+                filled = False
+                for key, f in self.date_fields.items():
+                    f.set(found.get(key))
+                    filled = filled or bool(found.get(key))
+                if filled:
+                    current = V.to_date(self.person.visa_issue if self.kind == "visa" else self.person.flight_date)
+                    self.apply_var.set(current is None)           # a person without dates gets them filled in
 
     def rotate(self, degrees: int) -> None:
         self.grid_.rotate_selected(degrees)
@@ -910,9 +963,10 @@ class PagePicker:
                 error(self.win, "One of the dates is not a date. Correct it or clear the box.")
                 return
         dates = {k: f.get_date() for k, f in self.date_fields.items() if f.get_date()}
+        apply_nat = self._detected_nationality if (self.kind == "passport" or self.apply_var.get()) else ""
         result = PickResult(self.source, sorted(it.page for it in chosen),
                             {it.page: it.rotation for it in chosen if it.rotation % 360}, dates,
-                            bool(self.apply_var.get() and dates))
+                            bool(self.apply_var.get() and dates), nationality=apply_nat)
         self.close()
         self.on_done(result)
 
@@ -1005,9 +1059,9 @@ class VisaPdfImportDialog:
         ttk.Checkbutton(tbar, text="Hide non-visa pages", variable=self.only_visas,
                         command=self._rebuild_table).pack(side="right")
 
-        cols = [("use", "Use", 42, "center"), ("page", "Page", 48, "center"), ("name", "Name (review)", 175, "w"),
-                ("passport", "Passport", 92, "w"), ("issued", "Issued", 88, "w"), ("days", "Days", 46, "e"),
-                ("candidate", "Candidate list check", 210, "w"), ("tracker", "Tracker", 68, "w")]
+        cols = [("use", "Use", 42, "center"), ("page", "Page", 48, "center"), ("name", "Name (review)", 165, "w"),
+                ("nationality", "Nationality", 95, "w"), ("passport", "Passport", 92, "w"), ("issued", "Issued", 88, "w"),
+                ("days", "Days", 46, "e"), ("candidate", "Candidate list check", 200, "w"), ("tracker", "Tracker", 68, "w")]
         self.table = DataTable(left, cols, height=16, searchable=True, stretch="candidate",
                                on_select=self._row_selected, on_double=lambda iid: self.toggle_selected())
         self.table.tag_colors(match="ok", possible="warn", none="muted", nosheet="fg")
@@ -1142,10 +1196,11 @@ class VisaPdfImportDialog:
                 note_parts.append(f"Stay: {ex.duration_of_stay}d")
             if ex.requester:
                 note_parts.append(f"Requester: {ex.requester}")
+            from ..core.nationality import normalize_nationality
             fields = {
                 "name": ex.full_name or fmap.get("name", ""),
                 "passport_no": ex.passport_no or fmap.get("passport_no", ""),
-                "nationality": ex.nationality or fmap.get("nationality", ""),
+                "nationality": normalize_nationality(ex.nationality or fmap.get("nationality", "")),
                 "visa_no": ex.visa_no,
                 "visa_type": ex.visa_type,
                 "visa_issue": ex.visa_issue,
@@ -1205,6 +1260,7 @@ class VisaPdfImportDialog:
             "use": "☑" if it.selected else "☐",
             "page": f"p.{it.page + 1}",
             "name": f.get("name") or "(no name)",
+            "nationality": f.get("nationality", ""),
             "passport": f.get("passport_no", ""),
             "issued": f.get("visa_issue", ""),
             "days": f.get("visa_days", ""),

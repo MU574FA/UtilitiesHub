@@ -377,7 +377,20 @@ def extract_visa_page_info(text: str, page: int = 0) -> ExtractedVisa:
         info.is_visa = True
         info.score = max(info.score, 6.0)
 
+    from .nationality import detect_nationality, normalize_nationality
+    if info.nationality:
+        info.nationality = normalize_nationality(info.nationality)
+    else:
+        info.nationality = detect_nationality(cleaned, include_weak=True)
+
     return info
+
+
+def detect_page_nationality(text: str) -> str:
+    """Detect and normalize nationality from a single visa/passport/document page text."""
+    from .nationality import detect_nationality
+    info = extract_visa_page_info(text)
+    return info.nationality or detect_nationality(text or "", include_weak=True)
 
 
 def extract_visas_from_texts(texts: list[str]) -> list[ExtractedVisa]:

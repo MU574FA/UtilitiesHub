@@ -33,9 +33,12 @@ def parse_mrz(text: str) -> dict | None:
     surname = re.sub(r"\s+", " ", parts[0].replace("<", " ").strip())
     given = re.sub(r"\s+", " ", " ".join(parts[1:]).replace("<", " ")).strip()
     res = dict(surname=surname, given=given, full=(given + " " + surname).strip().title(), country=l1[2:5],
+               nationality_code=l1[2:5], nationality="",
                number="", dob=None, expiry=None, sex="", checks=[], ok=False, has_line2=False)
     m2 = re.search(r"[A-Z0-9<]{44}", rest[:80])
     if not m2:
+        from .nationality import icao_to_nationality
+        res["nationality"] = icao_to_nationality(res["nationality_code"]) or icao_to_nationality(res["country"])
         return res
     l2 = m2.group(0)
 
@@ -43,6 +46,9 @@ def parse_mrz(text: str) -> dict | None:
         return "".join(_DIGITFIX.get(c, c) for c in s)
 
     dob, exp = num(l2[13:19]), num(l2[21:27])
+    res["nationality_code"] = l2[10:13]
+    from .nationality import icao_to_nationality
+    res["nationality"] = icao_to_nationality(res["nationality_code"]) or icao_to_nationality(res["country"])
     if not (dob.isdigit() and exp.isdigit()):
         return res
     res.update(has_line2=True, number=l2[0:9].replace("<", ""), sex=l2[20])
@@ -130,12 +136,14 @@ def passport_summary(text: str, min_months: int = 6, today: dt.date | None = Non
     """
     today = today or dt.date.today()
     mz = parse_mrz(text)
-    out = dict(surname="", given="", full="", number="", country="", dob="", expiry="", sex="", mrz="not found",
+    out = dict(surname="", given="", full="", number="", country="", nationality="", dob="", expiry="", sex="", mrz="not found",
                status="", days_left="", issues=[])
     expiry = None
     if mz:
+        from .nationality import detect_nationality
+        nat = mz.get("nationality") or detect_nationality(text, include_weak=False) or mz["country"]
         out.update(surname=mz["surname"], given=mz["given"], full=mz["full"], number=mz["number"], country=mz["country"],
-                   sex=mz["sex"].replace("<", ""), dob=mz["dob"].isoformat() if mz["dob"] else "")
+                   nationality=nat, sex=mz["sex"].replace("<", ""), dob=mz["dob"].isoformat() if mz["dob"] else "")
         expiry = mz["expiry"]
         if not mz["has_line2"]:
             out["mrz"] = "line 2 unreadable"
@@ -147,7 +155,9 @@ def passport_summary(text: str, min_months: int = 6, today: dt.date | None = Non
             out["mrz"] = "check digits failed"
             out["issues"].append("failed: " + ", ".join(bad))
     else:
+        from .nationality import detect_nationality
         out["surname"] = extract_surname(text)[0]
+        out["nationality"] = detect_nationality(text, include_weak=True)
         out["issues"].append("no MRZ found")
         expiry = passport_expiry_date(text)
     if expiry:

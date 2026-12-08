@@ -13,6 +13,7 @@ import re
 from typing import Any
 from urllib.parse import quote
 
+from .nationality import normalize_nationality
 from .textutil import slugify
 from .visa import (CHANNELS, LEVEL_LABEL, OUTCOMES, STATUSES, TICKET_STATES, Person, Policy, days_left, deadline_of,
                    human_days, iso, last_contact, last_contact_entry, level_of, next_due, parse_date_input, priority,
@@ -150,7 +151,10 @@ def table_to_people(records: list[dict], mapping: dict[str, str], today: dt.date
         p = Person(name=name)
         for f in ("passport_no", "nationality", "phone", "email", "position", "group", "visa_no", "visa_type",
                   "flight_no", "notes"):
-            setattr(p, f, _text(get(f)))
+            val = _text(get(f))
+            if f == "nationality" and val:
+                val = normalize_nationality(val)
+            setattr(p, f, val)
         for f in date_fields:
             raw = get(f)
             d = cell_date(raw, today, order)
