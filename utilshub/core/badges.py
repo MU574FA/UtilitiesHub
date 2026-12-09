@@ -12,14 +12,13 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Sequence
 
 from PIL import Image, ImageFilter, ImageOps
 
 from . import llm, ocr
 from .candidate_lookup import (
     SheetSource,
-    _load_book_cached,
     _load_tab_table,
     _resolve_search_cols,
     _resolve_sheets,
@@ -27,8 +26,8 @@ from .candidate_lookup import (
     parse_multi_values,
 )
 from .fuzzy import lev_ratio, name_score, prep_name
-from .sheets import SheetError, Table, cell_text, guess_name_column, load_book
-from .templates import base_values, render, tidy_filename
+from .sheets import SheetError, Table, cell_text, digits_only, guess_name_column, load_book_cached
+from .templates import base_values, render
 from .textutil import arabic_fold, has_arabic, sanitize_filename
 
 log = logging.getLogger(__name__)
@@ -129,8 +128,6 @@ _CHAR_MAP: dict[str, str] = {
     "ء": "", "لا": "la",
 }
 
-_TABLE_CACHE: dict[tuple[str, str, int], tuple[float, Table]] = {}
-
 
 # --------------------------------------------------------------------------- data models
 @dataclass
@@ -176,6 +173,48 @@ class CandidateMatch:
 
 
 # --------------------------------------------------------------------------- transliteration
+def _split_word_punctuation(word: str) -> tuple[str, str, str] | None:
+    m = re.match(r"^([^\w\u0600-\u06FF]*)(.*?)([^\w\u0600-\u06FF]*)$", word)
+    return m.groups() if m else None
+
+
+def _transliterate_arabic_chars(body: str) -> str:
+    """Character-by-character phonetic transliteration of a cleaned Arabic stem."""
+    out: list[str] = []
+    n = len(body)
+    i = 0
+    while i < n:
+        ch = body[i]
+        if ch == "ل" and i + 1 < n and body[i + 1] in ("ا", "أ", "إ", "آ"):
+            out.append("la")
+            i += 2
+            continue
+        if ch == "و":
+            if i == 0:
+                out.append("w")
+            elif i == n - 1:
+                out.append("o")
+            else:
+                prev_ok = body[i - 1] not in ("ا", "و", "ي")
+                next_ok = i + 1 < n and body[i + 1] not in ("ا", "و", "ي")
+                out.append("oo" if prev_ok and next_ok else "o")
+            i += 1
+            continue
+        if ch in ("ي", "ی"):
+            out.append("y" if i == 0 else "i")
+            i += 1
+            continue
+        if ch == "ا" and i == 0:
+            out.append("a")
+            i += 1
+            continue
+        out.append(_CHAR_MAP.get(ch, ch))
+        i += 1
+
+    res = re.sub(r"([a-z])\1\1+", r"\1\1", "".join(out))
+    return (res[0].upper() + res[1:]) if res else ""
+
+
 def _transliterate_word(word: str) -> str:
     """Transliterate a single Arabic word to readable Latin title-case."""
     if not word:
@@ -183,80 +222,31 @@ def _transliterate_word(word: str) -> str:
     if not has_arabic(word):
         return word.translate(_AR_TO_EN_DIGITS)
 
-    # Preserve leading/trailing punctuation such as parentheses or hyphens
-    m = re.match(r"^([^\w\u0600-\u06FF]*)(.*?)([^\w\u0600-\u06FF]*)$", word)
-    if not m:
+    parts = _split_word_punctuation(word)
+    if not parts:
         return word
-    lead, core, trail = m.groups()
+    lead, core, trail = parts
     if not core or not has_arabic(core):
         return word.translate(_AR_TO_EN_DIGITS)
 
-    # Handle hyphenated tokens like "ص-المجزر"
     if "-" in core:
         return lead + "-".join(_transliterate_word(p) for p in core.split("-")) + trail
 
     cleaned = _DIACRITICS.sub("", core).translate(_AR_TO_EN_DIGITS)
     folded = arabic_fold(cleaned)
-
-    # Exact dictionary hit (fast, natural spelling)
     if folded in _COMMON_NAMES:
         return lead + _COMMON_NAMES[folded] + trail
 
-    # "ال..." (Al-) prefix handling
     prefix = ""
     body = cleaned
-    folded_body = folded
     if len(folded) > 3 and folded.startswith("ال"):
         rest = folded[2:]
         if rest in _COMMON_NAMES:
             return lead + "Al-" + _COMMON_NAMES[rest] + trail
         prefix = "Al-"
         body = cleaned[2:]
-        folded_body = rest
 
-    # Character-by-character phonetic transliteration
-    out: list[str] = []
-    n = len(body)
-    i = 0
-    while i < n:
-        ch = body[i]
-        # Handle "لا" ligature
-        if ch == "ل" and i + 1 < n and body[i + 1] in ("ا", "أ", "إ", "آ"):
-            out.append("la")
-            i += 2
-            continue
-        # Context-aware "و" and "ي"
-        if ch == "و":
-            if i == 0:
-                out.append("w")
-            elif i == n - 1:
-                out.append("o")
-            else:
-                out.append("oo" if body[i - 1] not in ("ا", "و", "ي") and i + 1 < n and body[i + 1] not in ("ا", "و", "ي") else "o")
-            i += 1
-            continue
-        if ch in ("ي", "ی"):
-            if i == 0:
-                out.append("y")
-            elif i == n - 1:
-                out.append("i")
-            else:
-                out.append("i")
-            i += 1
-            continue
-        if ch == "ا" and i == 0:
-            out.append("a")
-            i += 1
-            continue
-        mapped = _CHAR_MAP.get(ch, ch)
-        out.append(mapped)
-        i += 1
-
-    res = "".join(out)
-    # Collapse triple letters and tidy
-    res = re.sub(r"([a-z])\1\1+", r"\1\1", res)
-    if res:
-        res = res[0].upper() + res[1:]
+    res = _transliterate_arabic_chars(body)
     return lead + prefix + res + trail
 
 
@@ -438,6 +428,63 @@ def _resolve_ocr_langs(cfg: ocr.OcrConfig, wanted_langs: str) -> tuple[str, list
     return ("+".join(usable) if usable else wanted), warnings
 
 
+def _try_ai_badge_ocr(base_im: Image.Image, badge_cfg: ocr.OcrConfig, rotation: int) -> tuple[BadgeData | None, str | None]:
+    """Attempt AI vision OCR for a badge image, returning `(parsed, warning)`."""
+    try:
+        im_for_ai = ImageOps.exif_transpose(base_im)
+        if rotation % 360:
+            im_for_ai = im_for_ai.rotate(-rotation, expand=True, fillcolor=(255, 255, 255))
+        txt = ocr.ai_ocr_image(im_for_ai, badge_cfg)
+        parsed = parse_badge_text(txt)
+        parsed.ocr_source = "ai"
+        if parsed.ar_name or parsed.badge_no:
+            return parsed, None
+    except (llm.LlmError, ocr.OcrUnavailable, OSError, ValueError, RuntimeError) as exc:
+        log.warning("Badge AI OCR failed, falling back to Tesseract: %s", exc)
+        return None, f"AI OCR unavailable ({exc}); used Tesseract."
+    return None, None
+
+
+def _run_tesseract_badge_passes(
+    base_im: Image.Image,
+    tess_cfg: ocr.OcrConfig,
+    usable_langs: str,
+    crop_mode: str,
+    rotation: int,
+) -> BadgeData:
+    def run_pass(mode: str) -> BadgeData:
+        prep = _prep_badge_image(base_im, crop_mode=mode, rotation=rotation)
+        txt = ocr._tesseract_image(prep, tess_cfg, config="--psm 6")
+        parsed = parse_badge_text(txt)
+        parsed.ocr_source = f"tesseract:{usable_langs}:{mode}"
+        return parsed
+
+    if crop_mode == "full":
+        return run_pass("full")
+    if crop_mode == "right":
+        return run_pass("right")
+    right_res = run_pass("right")
+    if _score_parsed(right_res)[0] >= 7:
+        return right_res
+    full_res = run_pass("full")
+    return right_res if _score_parsed(right_res) >= _score_parsed(full_res) else full_res
+
+
+def _retry_badge_digits(base_im: Image.Image, tess_cfg: ocr.OcrConfig, crop_mode: str, rotation: int) -> str:
+    """Secondary digits-only OCR pass on the lower half of the badge."""
+    try:
+        prep = _prep_badge_image(base_im, crop_mode="right" if crop_mode != "full" else "full", rotation=rotation)
+        w, h = prep.size
+        bottom = prep.crop((0, int(h * 0.55), w, h))
+        dig_cfg = replace(tess_cfg, languages="eng")
+        dig_txt = ocr._tesseract_image(bottom, dig_cfg, config="--psm 6 -c tessedit_char_whitelist=0123456789")
+        found = _extract_digits(dig_txt)
+        return found if len(found) >= 3 else ""
+    except (ocr.OcrUnavailable, OSError, ValueError, RuntimeError):
+        log.debug("Secondary badge digits OCR pass failed", exc_info=True)
+        return ""
+
+
 def extract_badge(path: str | Path, cfg: ocr.OcrConfig, languages: str = "ara+eng",
                   crop_mode: str = "auto", rotation: int = 0) -> BadgeData:
     """Read a badge image, run OCR (Arabic + English), and parse name, job title, and badge number."""
@@ -449,61 +496,25 @@ def extract_badge(path: str | Path, cfg: ocr.OcrConfig, languages: str = "ara+en
         raw_im.load()
         base_im = raw_im.copy()
 
-    # Check if AI vision OCR is active and preferred
     badge_cfg = replace(cfg, languages=languages or "ara+eng")
     warnings: list[str] = []
 
     if badge_cfg.ai_active and badge_cfg.ai_mode in ("ai", "ai_rules"):
-        try:
-            im_for_ai = ImageOps.exif_transpose(base_im)
-            if rotation % 360:
-                im_for_ai = im_for_ai.rotate(-rotation, expand=True, fillcolor=(255, 255, 255))
-            txt = ocr.ai_ocr_image(im_for_ai, badge_cfg)
-            parsed = parse_badge_text(txt)
-            parsed.ocr_source = "ai"
-            if parsed.ar_name or parsed.badge_no:
-                return parsed
-        except Exception as exc:
-            log.warning("Badge AI OCR failed, falling back to Tesseract: %s", exc)
-            warnings.append(f"AI OCR unavailable ({exc}); used Tesseract.")
+        ai_res, ai_warn = _try_ai_badge_ocr(base_im, badge_cfg, rotation)
+        if ai_res is not None:
+            return ai_res
+        if ai_warn:
+            warnings.append(ai_warn)
 
     usable_langs, lang_warns = _resolve_ocr_langs(badge_cfg, languages)
     warnings.extend(lang_warns)
     tess_cfg = replace(badge_cfg, languages=usable_langs)
 
-    def run_pass(mode: str) -> BadgeData:
-        prep = _prep_badge_image(base_im, crop_mode=mode, rotation=rotation)
-        txt = ocr._tesseract_image(prep, tess_cfg, config="--psm 6")
-        parsed = parse_badge_text(txt)
-        parsed.ocr_source = f"tesseract:{usable_langs}:{mode}"
-        return parsed
-
-    if crop_mode == "full":
-        result = run_pass("full")
-    elif crop_mode == "right":
-        result = run_pass("right")
-    else:
-        # Auto mode: try right text area first (avoids portrait noise), compare with full if incomplete
-        right_res = run_pass("right")
-        if _score_parsed(right_res)[0] >= 7:
-            result = right_res
-        else:
-            full_res = run_pass("full")
-            result = right_res if _score_parsed(right_res) >= _score_parsed(full_res) else full_res
-
-    # Secondary digits pass if badge_no wasn't captured clearly
+    result = _run_tesseract_badge_passes(base_im, tess_cfg, usable_langs, crop_mode, rotation)
     if not result.badge_no:
-        try:
-            prep = _prep_badge_image(base_im, crop_mode="right" if crop_mode != "full" else "full", rotation=rotation)
-            w, h = prep.size
-            bottom = prep.crop((0, int(h * 0.55), w, h))
-            dig_cfg = replace(tess_cfg, languages="eng")
-            dig_txt = ocr._tesseract_image(bottom, dig_cfg, config="--psm 6 -c tessedit_char_whitelist=0123456789")
-            found = _extract_digits(dig_txt)
-            if len(found) >= 3:
-                result.badge_no = found
-        except Exception:
-            pass
+        found = _retry_badge_digits(base_im, tess_cfg, crop_mode, rotation)
+        if found:
+            result.badge_no = found
 
     result.warnings.extend(warnings)
     return result
@@ -547,23 +558,6 @@ def render_badge_stem(template: str, ar_name: str = "", en_name: str = "", job_t
 
 
 # --------------------------------------------------------------------------- Excel multi-match similarity lookup
-def _load_table(path: str, sheet: str = "", header_row: int = 1) -> Table:
-    p = Path(path)
-    if not p.is_file():
-        raise SheetError(f"The spreadsheet was not found: {path}")
-    key = (str(p), sheet.strip(), max(1, int(header_row or 1)))
-    mtime = p.stat().st_mtime
-    cached = _TABLE_CACHE.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    book = load_book(p)
-    if sheet.strip() and sheet.strip() not in book.sheets:
-        raise SheetError(f"The spreadsheet has no tab called '{sheet}'. Tabs: {', '.join(book.names)}")
-    table = book.table(sheet.strip() or None, max(0, key[2] - 1))
-    _TABLE_CACHE[key] = (mtime, table)
-    return table
-
-
 def _resolve_column(table: Table, col_name: str, fallback_to_badge: bool = False) -> int:
     wanted = (col_name or "").strip()
     if wanted:
@@ -600,8 +594,8 @@ def _name_similarity_score(query: str, candidate: str) -> float:
 
 
 def _badge_no_score(query_no: str, cell_val: str) -> float:
-    q = re.sub(r"\D", "", (query_no or "").translate(_AR_TO_EN_DIGITS))
-    c = re.sub(r"\D", "", (cell_val or "").translate(_AR_TO_EN_DIGITS))
+    q = digits_only(query_no)
+    c = digits_only(cell_val)
     if not q or not c:
         return 0.0
     if q == c:
@@ -609,6 +603,83 @@ def _badge_no_score(query_no: str, cell_val: str) -> float:
     if len(q) >= 4 and (q in c or c in q):
         return 0.85
     return lev_ratio(q, c) if len(q) >= 4 else 0.0
+
+
+def _resolve_badge_table_cols(
+    table: Table,
+    wanted_cols: list[str],
+    mode: str,
+    *,
+    multi_tab: bool,
+    multi_col: bool,
+    strict_cols: bool,
+) -> tuple[list[int], int, list[int]]:
+    if multi_col and not multi_tab and not any(
+        h.casefold() in {c.casefold() for c in wanted_cols}
+        for h in table.headers
+    ):
+        raise SheetError(
+            f"The spreadsheet has no column called '{wanted_cols[0]}'. Columns: {', '.join(table.headers)}"
+        )
+    if wanted_cols:
+        search_cols = _resolve_search_cols(table, wanted_cols, strict=strict_cols)
+    else:
+        search_cols = [_resolve_column(table, "", fallback_to_badge=(mode == "badge_no"))]
+
+    guessed_name = guess_name_column(table.headers)
+    name_col = guessed_name if (not wanted_cols or guessed_name in search_cols) else search_cols[0]
+    badge_cols = [i for i, h in enumerate(table.headers) if _BADGE_NO_HDR.search(h)]
+    if wanted_cols and mode == "badge_no":
+        badge_search_cols = search_cols
+    elif wanted_cols:
+        badge_search_cols = list(dict.fromkeys([*badge_cols, *search_cols]))
+    else:
+        badge_search_cols = badge_cols or search_cols
+    return search_cols, name_col, badge_search_cols
+
+
+def _score_badge_row(
+    row: list,
+    headers: list[str],
+    search_cols: list[int],
+    badge_search_cols: list[int],
+    name_col: int,
+    *,
+    en_name: str,
+    ar_name: str,
+    badge_no: str,
+    mode: str,
+) -> tuple[float, str, str, str, str]:
+    name_val = cell_text(row[name_col]).strip() if name_col < len(row) else ""
+    best_score = 0.0
+    matched_val = name_val
+    matched_by = mode
+    matched_col = ""
+
+    def scan(cols: list[int], query: str, label: str, scorer) -> None:
+        nonlocal best_score, matched_val, matched_by, matched_col
+        if not query.strip():
+            return
+        for ci in cols:
+            val = cell_text(row[ci]).strip() if ci < len(row) else ""
+            if not val:
+                continue
+            s = scorer(query, val)
+            if s > best_score:
+                best_score, matched_val, matched_by, matched_col = s, val, label, headers[ci]
+
+    if mode == "en_name":
+        scan(search_cols, en_name, "en_name", _name_similarity_score)
+    elif mode == "ar_name":
+        scan(search_cols, ar_name, "ar_name", _name_similarity_score)
+    elif mode == "badge_no":
+        scan(badge_search_cols, badge_no, "badge_no", _badge_no_score)
+    else:
+        scan(badge_search_cols, badge_no, "badge_no", _badge_no_score)
+        scan(search_cols, en_name, "en_name", _name_similarity_score)
+        scan(search_cols, ar_name, "ar_name", _name_similarity_score)
+
+    return best_score, matched_val, matched_by, matched_col, name_val
 
 
 def search_badge_candidates(
@@ -629,7 +700,7 @@ def search_badge_candidates(
 
     Accounts for multiple similar names with different percentages so the user can review and pick.
     """
-    book = _load_book_cached(path)
+    book = load_book_cached(path)
     if not book.names:
         raise SheetError("The spreadsheet is empty.")
 
@@ -647,97 +718,21 @@ def search_badge_candidates(
             if multi_tab:
                 continue
             raise SheetError("The spreadsheet is empty.")
-        if multi_col and not multi_tab and not any(
-            h.casefold() in {c.casefold() for c in wanted_cols}
-            for h in table.headers
-        ):
-            raise SheetError(
-                f"The spreadsheet has no column called '{wanted_cols[0]}'. Columns: {', '.join(table.headers)}"
-            )
-
-        if wanted_cols:
-            search_cols = _resolve_search_cols(table, wanted_cols, strict=strict_cols)
-        else:
-            search_cols = [_resolve_column(table, "", fallback_to_badge=(mode == "badge_no"))]
-
-        guessed_name = guess_name_column(table.headers)
-        name_col = guessed_name if (not wanted_cols or guessed_name in search_cols) else search_cols[0]
-        badge_cols = [i for i, h in enumerate(table.headers) if _BADGE_NO_HDR.search(h)]
-        if wanted_cols and mode == "badge_no":
-            badge_search_cols = search_cols
-        elif wanted_cols:
-            badge_search_cols = list(dict.fromkeys([*badge_cols, *search_cols]))
-        else:
-            badge_search_cols = badge_cols or search_cols
-
+        search_cols, name_col, badge_search_cols = _resolve_badge_table_cols(
+            table, wanted_cols, mode, multi_tab=multi_tab, multi_col=multi_col, strict_cols=strict_cols
+        )
         for row, excel_row in zip(table.rows, table.excel_rows):
-            name_val = cell_text(row[name_col]).strip() if name_col < len(row) else ""
-            best_score = 0.0
-            matched_val = name_val
-            matched_by = mode
-            matched_col = ""
-
-            if mode == "en_name":
-                if en_name.strip():
-                    for ci in search_cols:
-                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
-                        if not val:
-                            continue
-                        s = _name_similarity_score(en_name, val)
-                        if s > best_score:
-                            best_score, matched_val, matched_by, matched_col = s, val, "en_name", table.headers[ci]
-            elif mode == "ar_name":
-                if ar_name.strip():
-                    for ci in search_cols:
-                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
-                        if not val:
-                            continue
-                        s = _name_similarity_score(ar_name, val)
-                        if s > best_score:
-                            best_score, matched_val, matched_by, matched_col = s, val, "ar_name", table.headers[ci]
-            elif mode == "badge_no":
-                if badge_no.strip():
-                    for ci in badge_search_cols:
-                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
-                        if not val:
-                            continue
-                        s = _badge_no_score(badge_no, val)
-                        if s > best_score:
-                            best_score, matched_val, matched_by, matched_col = s, val, "badge_no", table.headers[ci]
-            else:  # auto: check badge_no exact/near, en_name, and ar_name — take highest
-                if badge_no.strip():
-                    for ci in badge_search_cols:
-                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
-                        if not val:
-                            continue
-                        s_id = _badge_no_score(badge_no, val)
-                        if s_id > best_score:
-                            best_score, matched_val, matched_by, matched_col = s_id, val, "badge_no", table.headers[ci]
-                if en_name.strip():
-                    for ci in search_cols:
-                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
-                        if not val:
-                            continue
-                        s_en = _name_similarity_score(en_name, val)
-                        if s_en > best_score:
-                            best_score, matched_val, matched_by, matched_col = s_en, val, "en_name", table.headers[ci]
-                if ar_name.strip():
-                    for ci in search_cols:
-                        val = cell_text(row[ci]).strip() if ci < len(row) else ""
-                        if not val:
-                            continue
-                        s_ar = _name_similarity_score(ar_name, val)
-                        if s_ar > best_score:
-                            best_score, matched_val, matched_by, matched_col = s_ar, val, "ar_name", table.headers[ci]
-
+            best_score, matched_val, matched_by, matched_col, name_val = _score_badge_row(
+                row, table.headers, search_cols, badge_search_cols, name_col,
+                en_name=en_name, ar_name=ar_name, badge_no=badge_no, mode=mode,
+            )
             if best_score >= threshold:
-                fields = _row_fields(table, row)
                 matches.append(CandidateMatch(
                     score=best_score,
                     row=excel_row,
                     matched_value=matched_val or name_val,
                     matched_by=matched_by,
-                    fields=fields,
+                    fields=_row_fields(table, row),
                     name_value=name_val or matched_val,
                     source_path=str(path),
                     sheet=table.sheet,
@@ -804,7 +799,7 @@ def list_sheet_columns(path: str, sheet: str = "", header_row: int = 1) -> tuple
     p = Path(path)
     if not p.is_file():
         return [], []
-    book = load_book(p)
+    book = load_book_cached(p)
     table = book.table(sheet.strip() or None, max(0, max(1, int(header_row or 1)) - 1))
     return list(book.names), list(table.headers)
 
@@ -833,7 +828,7 @@ def find_candidate_cvs(
 
     queries = list(dict.fromkeys(q.strip() for q in (matched_name, en_name, ar_name, *extra_names) if q and q.strip()))
     prepared_queries = [(q, [t for t in prep_name(q).tokens if len(t) >= 2]) for q in queries]
-    bn_digits = re.sub(r"\D", "", (badge_no or "").translate(_AR_TO_EN_DIGITS))
+    bn_digits = digits_only(badge_no)
     results: list[tuple[float, Path]] = []
 
     for p in root.rglob("*"):

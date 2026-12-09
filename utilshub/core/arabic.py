@@ -10,6 +10,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+from ._pdf_backend import fitz
 from .textutil import has_arabic
 
 try:
@@ -17,11 +18,6 @@ try:
     from bidi.algorithm import get_display
 except ImportError:                                   # optional: text is then drawn as it is
     arabic_reshaper = get_display = None
-
-try:
-    import pymupdf as fitz
-except ImportError:
-    import fitz  # type: ignore
 
 _WIN = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 FONT_CANDIDATES = [  # (regular, bold)

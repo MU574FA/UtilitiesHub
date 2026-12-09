@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import logging
 import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -26,8 +27,10 @@ from .fuzzy import FuzzyIndex
 from .imaging import open_rgb
 from .mrz import extract_surname, parse_mrz, passport_expiry_date
 from .readers import DocInfo
-from .rules import LEVEL_STATUS, Rule, evaluate_rule, parse_keywords, score_rules
+from .rules import LEVEL_STATUS, Rule, evaluate_rule, parse_keywords
 from .textutil import arabic_fold, fold_accents, norm_ascii
+
+_log = logging.getLogger(__name__)
 
 LEVEL_TO_STATUS = LEVEL_STATUS        # required->fail recommended->warn optional->info
 
@@ -180,15 +183,25 @@ def _detect_photo_face(info: DocInfo) -> int | None:
     try:
         import cv2
         import numpy as np
-
-        src = info.img_bytes or info.path
-        img = open_rgb(src)
-        img.thumbnail((500, 500))
-        gray = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2GRAY)
-        cc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        count = len(cc.detectMultiScale(gray, 1.1, 5, minSize=(30, 30)))
-    except Exception:
-        count = None
+    except ImportError:
+        cv2 = None
+        np = None
+    if cv2 is not None and np is not None:
+        cascade_cls = getattr(cv2, "CascadeClassifier", None)
+        cv2_data = getattr(cv2, "data", None)
+        haarcascades = getattr(cv2_data, "haarcascades", None)
+        if cascade_cls is None or not haarcascades:
+            return None
+        try:
+            src = info.img_bytes or info.path
+            img = open_rgb(src)
+            img.thumbnail((500, 500))
+            gray = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2GRAY)
+            cc = cascade_cls(haarcascades + "haarcascade_frontalface_default.xml")
+            count = len(cc.detectMultiScale(gray, 1.1, 5, minSize=(30, 30)))
+        except (OSError, ValueError, RuntimeError, AttributeError, cv2.error):
+            _log.debug("Face detection failed for %s", info.path, exc_info=True)
+            count = None
     if cache_key is not None:
         if len(_FACE_CACHE) >= _FACE_CACHE_MAX:
             _FACE_CACHE.pop(next(iter(_FACE_CACHE)))
@@ -222,6 +235,240 @@ class ScoreDetail:
     reasons: list[str] = field(default_factory=list)
 
 
+def _score_keyword_rule(
+    dtype_id: str,
+    rule: Rule,
+    res,
+    text: str,
+    threshold: float,
+    index: FuzzyIndex | None,
+    cache: dict[str, Any],
+) -> tuple[bool, float, list[str]]:
+    """Score one keyword rule (exact + OCR-letter recovery). Returns `(passed_gate, points, reasons)`."""
+    mult = 0.5 if rule.level == "optional" else 1.0
+    parsed = parse_keywords(rule.pattern)
+    by_canon = {canon: variants for canon, variants in parsed}
+    matched_exact: list[str] = []
+    for canon in res.values:
+        variants = by_canon.get(canon, [canon])
+        if rule.match == "contains" and not rule.compact:
+            if not _short_contains_hit(variants, text, rule.ignore_case):
+                fuzzy_cut = (rule.fuzzy_level / 100) if rule.fuzzy_level else threshold
+                if not (rule.fuzzy and index is not None and any(len(v.strip()) >= 5 and index.find(v, fuzzy_cut) for v in variants)):
+                    continue
+        matched_exact.append(canon)
+
+    matched_ocr: list[str] = []
+    if rule.level != "required" and not rule.compact and text.strip():
+        matched_lower = {c.lower() for c in matched_exact}
+        for canon, variants in parsed:
+            if canon.lower() in matched_lower:
+                continue
+            long_vars = [v for v in variants if len(v.strip()) >= 5]
+            if not long_vars:
+                continue
+            if "ocr_cleaned" not in cache:
+                cache["ocr_cleaned"] = _ocr_clean_letters(text)
+            cleaned_rule = Rule(
+                label=rule.label, kind="keyword", pattern=", ".join(long_vars),
+                enabled=True, level=rule.level, weight=rule.weight,
+                ignore_case=rule.ignore_case, match=rule.match, fuzzy=False,
+                compact=False, scope="text", multiple=True,
+            )
+            if evaluate_rule(cleaned_rule, cache["ocr_cleaned"], "", threshold).hit:
+                matched_ocr.append(canon)
+                continue
+            if index is not None and any(index.find(v, max(threshold, 0.85)) for v in long_vars):
+                matched_ocr.append(canon)
+
+    if rule.level == "required" and not matched_exact:
+        return False, 0.0, []
+
+    points = 0.0
+    reasons: list[str] = []
+    for canon in matched_exact:
+        factor = 1.0
+        if dtype_id == "passport" and canon.lower() == "passport":
+            if "has_mrz" not in cache:
+                cache["has_mrz"] = bool(parse_mrz(text))
+            if not cache["has_mrz"] and _PASSPORT_REF_RE.search(text):
+                stripped = _PASSPORT_REF_RE.sub(" ", text)
+                if not _PASSPORT_WORD_RE.search(stripped):
+                    factor = 0.35
+        points += rule.weight * mult * factor
+        reasons.append(canon)
+    for canon in matched_ocr:
+        points += 0.75 * rule.weight * mult
+        reasons.append(f"{canon} (OCR)")
+    return True, points, reasons
+
+
+def _score_text_rules(
+    dtype: DocType,
+    text_rules: list[Rule],
+    text: str,
+    threshold: float,
+    index: FuzzyIndex | None,
+) -> tuple[bool, float, float, list[str]]:
+    """Evaluate text-scoped regex and keyword rules. Returns `(passed, text_total, strong_hits, reasons)`."""
+    text_total = 0.0
+    strong_hits = 0.0
+    reasons: list[str] = []
+    cache: dict[str, Any] = {}
+
+    for rule in text_rules:
+        res = evaluate_rule(rule, text, "", threshold, index)
+        if res.error:
+            continue
+        if rule.kind != "keyword":
+            mult = 0.5 if rule.level == "optional" else 1.0
+            if res.hit:
+                text_total += rule.weight * mult
+                strong_hits += rule.weight
+                reasons.append(rule.display_name())
+            elif rule.level == "required":
+                return False, 0.0, 0.0, []
+            continue
+
+        passed, pts, kw_reasons = _score_keyword_rule(dtype.id, rule, res, text, threshold, index, cache)
+        if not passed:
+            return False, 0.0, 0.0, []
+        text_total += pts
+        reasons.extend(kw_reasons)
+
+    return True, text_total, strong_hits, reasons
+
+
+def _score_filename_rules(
+    name_rules: list[Rule],
+    filename: str,
+    threshold: float,
+) -> tuple[bool, float, bool, list[str]]:
+    """Evaluate filename-scoped rules. Returns `(passed, delta, hit_any, reasons)`."""
+    delta = 0.0
+    hit_any = False
+    reasons: list[str] = []
+    for rule in name_rules:
+        res = evaluate_rule(rule, "", filename, threshold)
+        if res.hit:
+            hit_any = True
+            delta += rule.weight * (0.5 if rule.level == "optional" else 1.0)
+            reasons.append(f"filename: {', '.join(res.values[:2])}")
+        elif rule.level == "required":
+            return False, 0.0, False, []
+    return True, delta, hit_any, reasons
+
+
+def _score_passport_heuristics(
+    info: DocInfo,
+    text: str,
+    folded: str,
+    name_hit_any: bool,
+    detail: ScoreDetail,
+) -> None:
+    mz = parse_mrz(text)
+    if mz and mz["has_line2"] and mz["ok"]:
+        detail.strong_hits += 3.0
+        detail.raw += 3.0
+        detail.text_hits += 3.0
+        detail.score += 0.95
+        detail.reasons.append("valid MRZ")
+    elif mz and mz["has_line2"]:
+        detail.strong_hits += 2.0
+        detail.raw += 2.0
+        detail.text_hits += 2.0
+        detail.score += 0.75
+        detail.reasons.append("MRZ detected")
+    elif mz:
+        detail.strong_hits += 1.2
+        detail.raw += 1.5
+        detail.text_hits += 1.5
+        detail.score += 0.55
+        detail.reasons.append("MRZ line 1")
+    extra_hits = len({m.group(0).lower() for m in _PASSPORT_EXTRA_RE.finditer(folded)})
+    if extra_hits and (detail.text_hits > 0 or name_hit_any):
+        detail.raw += 0.35 * extra_hits
+        detail.text_hits += 0.35 * extra_hits
+        detail.score += 0.15 * min(2, extra_hits)
+        detail.reasons.append("passport fields")
+    if not mz and info.pages >= 4 and not name_hit_any:
+        detail.score *= 0.6
+        detail.raw *= 0.6
+
+
+def _score_bank_heuristics(text: str, folded: str, detail: ScoreDetail) -> None:
+    line_compact = "\n".join(re.sub(r"[ \t]+", "", ln) for ln in text.upper().splitlines())
+    iban_hit = any(sum(c.isdigit() for c in m.group(0)[4:]) >= 4 for m in _IBAN_COMPACT_RE.finditer(line_compact))
+    if iban_hit:
+        detail.strong_hits += 2.0
+        detail.raw += 2.0
+        detail.text_hits += 2.0
+        detail.score += 0.55
+        detail.reasons.append("IBAN pattern")
+    if _BANK_ACCT_RE.search(text):
+        detail.strong_hits += 1.0
+        detail.raw += 1.0
+        detail.text_hits += 1.0
+        detail.score += 0.35
+        detail.reasons.append("account no.")
+    for label, rx in _BANK_GROUPS:
+        if rx.search(folded):
+            detail.strong_hits += 0.5
+            detail.raw += 0.8
+            detail.text_hits += 0.8
+            detail.score += 0.25
+            detail.reasons.append(label)
+
+
+def _score_medical_heuristics(folded: str, detail: ScoreDetail) -> None:
+    for label, rx in _MEDICAL_GROUPS:
+        if rx.search(folded):
+            detail.strong_hits += 1.0
+            detail.raw += 1.2
+            detail.text_hits += 1.2
+            detail.score += 0.40
+            detail.reasons.append(label)
+
+
+def _score_low_text_photo(info: DocInfo, text: str, detail: ScoreDetail) -> None:
+    real_words, real_chars = text_stats(text)
+    if real_words <= 10 and real_chars < 60:
+        detail.score += 0.50
+        detail.raw += 0.50
+        detail.reasons.append("photo (low text)")
+        if info.w > 0 and info.h > 0:
+            ratio = info.w / info.h
+            if 0.5 <= ratio <= 1.15:
+                detail.score += 0.10
+                detail.raw += 0.20
+            elif ratio > 2.2 or (info.h / info.w) > 2.5:
+                detail.score -= 0.15
+                detail.raw -= 0.15
+        faces = _detect_photo_face(info)
+        if faces == 1:
+            detail.score += 0.25
+            detail.raw += 1.0
+            detail.strong_hits += 1.5
+            detail.reasons.append("face detected")
+    elif detail.text_hits == 0 and (real_words >= 20 or real_chars >= 120):
+        detail.score *= 0.25
+        detail.raw *= 0.25
+
+
+def _dedupe_reasons(reasons: list[str]) -> list[str]:
+    dedup: list[str] = []
+    seen: set[str] = set()
+    ordered = [r for r in reasons if not r.endswith(" (OCR)")] + [r for r in reasons if r.endswith(" (OCR)")]
+    for r in ordered:
+        rl = r.lower()
+        if rl not in seen:
+            seen.add(rl)
+            dedup.append(r)
+        if len(dedup) >= 5:
+            break
+    return dedup
+
+
 def explain_doctype(dtype: DocType, info: DocInfo, filename: str = "", threshold: float = 0.8,
                     index: FuzzyIndex | None = None) -> ScoreDetail:
     """Score `info` against `dtype` and explain why (score, raw weight, strong hits, reasons)."""
@@ -233,194 +480,38 @@ def explain_doctype(dtype: DocType, info: DocInfo, filename: str = "", threshold
     if index is None and text.strip() and any(r.kind == "keyword" for r in text_rules):
         index = FuzzyIndex(text)
 
-    text_total = 0.0
-    strong_hits = 0.0
-    reasons: list[str] = []
-    ocr_cleaned: str | None = None
-    has_mrz: bool | None = None
-
-    for rule in text_rules:
-        res = evaluate_rule(rule, text, "", threshold, index)
-        if res.error:
-            continue
-        mult = 0.5 if rule.level == "optional" else 1.0
-        if rule.kind != "keyword":
-            if res.hit:
-                text_total += rule.weight * mult
-                strong_hits += rule.weight
-                reasons.append(rule.display_name())
-            elif rule.level == "required":
-                return ScoreDetail()
-            continue
-
-        parsed = parse_keywords(rule.pattern)
-        by_canon = {canon: variants for canon, variants in parsed}
-        matched_exact: list[str] = []
-        for canon in res.values:
-            variants = by_canon.get(canon, [canon])
-            if rule.match == "contains" and not rule.compact:
-                if not _short_contains_hit(variants, text, rule.ignore_case):
-                    # only accept if fuzzy rule explicitly matched a >=5 char variant
-                    if not (rule.fuzzy and index is not None and any(len(v.strip()) >= 5 and index.find(v, (rule.fuzzy_level / 100) if rule.fuzzy_level else threshold) for v in variants)):
-                        continue
-            matched_exact.append(canon)
-
-        matched_ocr: list[str] = []
-        if rule.level != "required" and not rule.compact and text.strip():
-            matched_lower = {c.lower() for c in matched_exact}
-            for canon, variants in parsed:
-                if canon.lower() in matched_lower:
-                    continue
-                long_vars = [v for v in variants if len(v.strip()) >= 5]
-                if not long_vars:
-                    continue
-                if ocr_cleaned is None:
-                    ocr_cleaned = _ocr_clean_letters(text)
-                cleaned_rule = Rule(
-                    label=rule.label, kind="keyword", pattern=", ".join(long_vars),
-                    enabled=True, level=rule.level, weight=rule.weight,
-                    ignore_case=rule.ignore_case, match=rule.match, fuzzy=False,
-                    compact=False, scope="text", multiple=True,
-                )
-                if evaluate_rule(cleaned_rule, ocr_cleaned, "", threshold).hit:
-                    matched_ocr.append(canon)
-                    continue
-                if index is not None and any(index.find(v, max(threshold, 0.85)) for v in long_vars):
-                    matched_ocr.append(canon)
-
-        if rule.level == "required" and not matched_exact:
-            return ScoreDetail()
-
-        for canon in matched_exact:
-            factor = 1.0
-            if dtype.id == "passport" and canon.lower() == "passport":
-                if has_mrz is None:
-                    has_mrz = bool(parse_mrz(text))
-                if not has_mrz and _PASSPORT_REF_RE.search(text):
-                    stripped = _PASSPORT_REF_RE.sub(" ", text)
-                    if not _PASSPORT_WORD_RE.search(stripped):
-                        factor = 0.35
-            text_total += rule.weight * mult * factor
-            reasons.append(canon)
-        for canon in matched_ocr:
-            text_total += 0.75 * rule.weight * mult
-            reasons.append(f"{canon} (OCR)")
+    ok_text, text_total, strong_hits, reasons = _score_text_rules(dtype, text_rules, text, threshold, index)
+    if not ok_text:
+        return ScoreDetail()
 
     sc = min(1.0, text_total / max(0.01, dtype.min_signals)) if text_rules else 0.0
-    raw = text_total
-    text_hits = text_total
+    ok_name, name_delta, name_hit_any, name_reasons = _score_filename_rules(name_rules, filename, threshold)
+    if not ok_name:
+        return ScoreDetail()
 
-    name_hit_any = False
-    for rule in name_rules:
-        res = evaluate_rule(rule, "", filename, threshold)
-        if res.hit:
-            name_hit_any = True
-            delta = rule.weight * (0.5 if rule.level == "optional" else 1.0)
-            sc += delta
-            raw += delta
-            reasons.append(f"filename: {', '.join(res.values[:2])}")
-        elif rule.level == "required":
-            return ScoreDetail()
+    detail = ScoreDetail(
+        score=sc + name_delta,
+        raw=text_total + name_delta,
+        text_hits=text_total,
+        strong_hits=strong_hits,
+        reasons=reasons + name_reasons,
+    )
 
-    # Built-in domain structural signals (applied when required gates passed)
-    folded = arabic_fold(fold_accents(text)) if text else ""
-    if dtype.id == "passport" and text.strip():
-        mz = parse_mrz(text)
-        if mz and mz["has_line2"] and mz["ok"]:
-            strong_hits += 3.0
-            raw += 3.0
-            text_hits += 3.0
-            sc += 0.95
-            reasons.append("valid MRZ")
-        elif mz and mz["has_line2"]:
-            strong_hits += 2.0
-            raw += 2.0
-            text_hits += 2.0
-            sc += 0.75
-            reasons.append("MRZ detected")
-        elif mz:
-            strong_hits += 1.2
-            raw += 1.5
-            text_hits += 1.5
-            sc += 0.55
-            reasons.append("MRZ line 1")
-        extra_hits = len({m.group(0).lower() for m in _PASSPORT_EXTRA_RE.finditer(folded)})
-        if extra_hits and (text_hits > 0 or name_hit_any):
-            raw += 0.35 * extra_hits
-            text_hits += 0.35 * extra_hits
-            sc += 0.15 * min(2, extra_hits)
-            reasons.append("passport fields")
-        if not mz and info.pages >= 4 and not name_hit_any:
-            sc *= 0.6
-            raw *= 0.6
+    if text.strip():
+        folded = arabic_fold(fold_accents(text))
+        if dtype.id == "passport":
+            _score_passport_heuristics(info, text, folded, name_hit_any, detail)
+        elif dtype.id == "bank":
+            _score_bank_heuristics(text, folded, detail)
+        elif dtype.id == "medical":
+            _score_medical_heuristics(folded, detail)
 
-    elif dtype.id == "bank" and text.strip():
-        line_compact = "\n".join(re.sub(r"[ \t]+", "", ln) for ln in text.upper().splitlines())
-        iban_hit = any(sum(c.isdigit() for c in m.group(0)[4:]) >= 4 for m in _IBAN_COMPACT_RE.finditer(line_compact))
-        if iban_hit:
-            strong_hits += 2.0
-            raw += 2.0
-            text_hits += 2.0
-            sc += 0.55
-            reasons.append("IBAN pattern")
-        if _BANK_ACCT_RE.search(text):
-            strong_hits += 1.0
-            raw += 1.0
-            text_hits += 1.0
-            sc += 0.35
-            reasons.append("account no.")
-        for label, rx in _BANK_GROUPS:
-            if rx.search(folded):
-                strong_hits += 0.5
-                raw += 0.8
-                text_hits += 0.8
-                sc += 0.25
-                reasons.append(label)
-
-    elif dtype.id == "medical" and text.strip():
-        for label, rx in _MEDICAL_GROUPS:
-            if rx.search(folded):
-                strong_hits += 1.0
-                raw += 1.2
-                text_hits += 1.2
-                sc += 0.40
-                reasons.append(label)
-
-    real_words, real_chars = text_stats(text)
     if dtype.low_text_bonus and info.kind == "image":
-        if real_words <= 10 and real_chars < 60:
-            sc += 0.50
-            raw += 0.50
-            reasons.append("photo (low text)")
-            if info.w > 0 and info.h > 0:
-                ratio = info.w / info.h
-                if 0.5 <= ratio <= 1.15:
-                    sc += 0.10
-                    raw += 0.20
-                elif ratio > 2.2 or (info.h / info.w) > 2.5:
-                    sc -= 0.15
-                    raw -= 0.15
-            faces = _detect_photo_face(info)
-            if faces == 1:
-                sc += 0.25
-                raw += 1.0
-                strong_hits += 1.5
-                reasons.append("face detected")
-        elif text_hits == 0 and (real_words >= 20 or real_chars >= 120):
-            sc *= 0.25
-            raw *= 0.25
+        _score_low_text_photo(info, text, detail)
 
-    dedup_reasons: list[str] = []
-    seen_r: set[str] = set()
-    ordered_reasons = [r for r in reasons if not r.endswith(" (OCR)")] + [r for r in reasons if r.endswith(" (OCR)")]
-    for r in ordered_reasons:
-        rl = r.lower()
-        if rl not in seen_r:
-            seen_r.add(rl)
-            dedup_reasons.append(r)
-        if len(dedup_reasons) >= 5:
-            break
-    return ScoreDetail(max(0.0, min(1.0, sc)), raw, text_hits, strong_hits, dedup_reasons)
+    detail.score = max(0.0, min(1.0, detail.score))
+    detail.reasons = _dedupe_reasons(detail.reasons)
+    return detail
 
 
 def score_doctype(dtype: DocType, info: DocInfo, filename: str = "", threshold: float = 0.8,

@@ -18,7 +18,6 @@ from tkinter import filedialog, ttk
 
 from ..core import visa as V
 from ..core import visa_files, visa_io
-from ..core.candidate_lookup import SheetSource, resolve_tool_sheet_sources
 from ..core.schema import Opt
 from ..core.settings import data_dir
 from ..core.sheets import write_csv, write_xlsx
@@ -28,8 +27,6 @@ from ..ui.visa_dialogs import (FollowupDialog, ImportDialog, KindDialog, PagePic
                                TemplateDialog, VisaImportItem, VisaPdfImportDialog, show_candidate_info_popup)
 from ..ui.widgets import DataTable, Tooltip, ask_text, confirm, copy_to_clipboard, error, info, style_text, tip
 from .base import Command, Tool
-
-_log = __import__("logging").getLogger(__name__)
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +53,13 @@ class VisaTracker(Tool):
     stats_when_closed = True
     input_path_key = "input_folder"
     output_path_key = "output_folder"
+    sheet_prefix = "visa"
+    sheet_col_key = "info_name_column"
+    sheet_label = "Visa Tracker sheet"
+    sheet_fallbacks = (
+        ("docpacker", "info_name_column", "DocPacker sheet"),
+        ("candidate_lookup", "info_name_column", "Candidate Lookup sheet"),
+    )
     description = ("Track every candidate's visa window (e.g. 90 days), who to contact today, tickets, the stored visa "
                    "page and a proof log of every follow-up.")
 
@@ -159,32 +163,6 @@ class VisaTracker(Tool):
 
     def my_name(self) -> str:
         return (self.get("my_name") or "").strip()
-
-    def candidate_sheet_sources(self) -> list[SheetSource]:
-        """Return configured candidate sheets for Visa Tracker (falling back to DocPacker / Candidate Lookup)."""
-        return resolve_tool_sheet_sources(
-            self.settings,
-            "visa",
-            col_key="info_name_column",
-            own_label="Visa Tracker sheet",
-            fallback_chain=[
-                ("docpacker", "info_name_column", "DocPacker sheet"),
-                ("candidate_lookup", "info_name_column", "Candidate Lookup sheet"),
-            ],
-        )
-
-    def candidate_sheet_config(self) -> tuple[str, str, str, int]:
-        """Return primary (path, tab, name_column, header_row), falling back to DocPacker's sheet when empty."""
-        sources = self.candidate_sheet_sources()
-        if sources:
-            s = sources[0]
-            return (
-                s.path,
-                "*" if s.all_sheets else ", ".join(s.sheets),
-                ", ".join(s.columns),
-                s.header_row,
-            )
-        return ("", "", "", 1)
 
     def templates(self) -> list[dict]:
         raw = self.settings.get("visastate.templates")
@@ -310,63 +288,83 @@ class VisaTracker(Tool):
     def build(self, parent: ttk.Frame) -> None:
         st = self.ensure_store()
         if st is None:
-            ttk.Label(parent, text="Visa Tracker", style="H2.TLabel").pack(anchor="w")
-            ttk.Label(parent, text=self.store_error, style="Err.TLabel", wraplength=700, justify="left").pack(anchor="w", pady=8)
-            row = ttk.Frame(parent)
-            row.pack(anchor="w")
-            ttk.Button(row, text="Try again", command=self._retry_store).pack(side="left")
-            ttk.Button(row, text="Open settings", command=lambda: self.app.open_settings(self.id)).pack(side="left", padx=6)
+            self._build_store_error(parent)
             return
+        self._build_header(parent)
+        export, more = self._build_menus(parent)
+        self._menus = (export, more)
+        self._build_toolbar(parent, export, more)
+        self._build_filters(parent)
+        self._build_main_panes(parent)
+        self.refresh()
 
-        # -- header --------------------------------------------------------------------------------
+    def _build_store_error(self, parent: ttk.Frame) -> None:
+        ttk.Label(parent, text="Visa Tracker", style="H2.TLabel").pack(anchor="w")
+        ttk.Label(parent, text=self.store_error, style="Err.TLabel", wraplength=700, justify="left").pack(anchor="w", pady=8)
+        row = ttk.Frame(parent)
+        row.pack(anchor="w")
+        ttk.Button(row, text="Try again", command=self._retry_store).pack(side="left")
+        ttk.Button(row, text="Open settings", command=lambda: self.app.open_settings(self.id)).pack(side="left", padx=6)
+
+    def _build_header(self, parent: ttk.Frame) -> None:
         head = ttk.Frame(parent)
         head.pack(fill="x")
         ttk.Label(head, text="🛫  Visa Tracker", style="H2.TLabel").pack(side="left")
         self.summary = ttk.Label(head, style="Muted.TLabel")
         self.summary.pack(side="left", padx=(12, 0))
 
-        # -- toolbar (actions, grouped like DocPacker) ---------------------------------------------
+    def _build_menus(self, parent: ttk.Frame) -> tuple[tk.Menu, tk.Menu]:
         export, more = tk.Menu(parent, tearoff=False), tk.Menu(parent, tearoff=False)
-        for label, cmd in (("Excel / CSV list of everybody…", self.export_people),
-                           ("Follow-up proof log (Excel)…", self.export_followups),
-                           ("Calendar file (.ics) for Outlook / Google…", self.export_calendar),
-                           ("Copy a status summary for e-mail", self.copy_summary)):
+        for label, cmd in (
+            ("Excel / CSV list of everybody…", self.export_people),
+            ("Follow-up proof log (Excel)…", self.export_followups),
+            ("Calendar file (.ics) for Outlook / Google…", self.export_calendar),
+            ("Copy a status summary for e-mail", self.copy_summary),
+        ):
             export.add_command(label=label, command=cmd)
-        for label, cmd in (("Choose columns…", self.columns_menu), ("Message templates…", self.edit_templates),
-                           ("🌍 Detect missing nationalities", lambda: self.detect_nationality(missing_only=True)),
-                           (None, None), ("Back up now", self.backup_now), ("Restore from a backup…", self.restore_backup),
-                           ("Open the data folder", lambda: open_path(self.store.folder)), (None, None),
-                           ("Settings…", lambda: self.app.open_settings(self.id))):
+        for label, cmd in (
+            ("Choose columns…", self.columns_menu),
+            ("Message templates…", self.edit_templates),
+            ("🌍 Detect missing nationalities", lambda: self.detect_nationality(missing_only=True)),
+            (None, None),
+            ("Back up now", self.backup_now),
+            ("Restore from a backup…", self.restore_backup),
+            ("Open the data folder", lambda: open_path(self.store.folder)),
+            (None, None),
+            ("Settings…", lambda: self.app.open_settings(self.id)),
+        ):
             if label is None:
                 more.add_separator()
             else:
                 more.add_command(label=label, command=cmd)
-        self._menus = (export, more)
+        return export, more
 
+    def _build_toolbar(self, parent: ttk.Frame, export: tk.Menu, more: tk.Menu) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(4, 0))
         add_btn = ttk.Button(bar, text="＋ Add person", style="Accent.TButton", command=self.add_person)
         add_btn.pack(side="left", padx=(0, 3))
         Tooltip(add_btn, "Add a new person manually (Ctrl+N)")
-        for text, cmd, tp in (("📄 Import Visa PDF…", self.import_visa_pdf,
-                               "Extract multiple visas from a PDF, check against your candidate sheet, and review before importing"),
-                              ("📊 Import Sheet…", self.import_file,
-                               "Import people from an Excel or CSV spreadsheet")):
+        for text, cmd, tp in (
+            ("📄 Import Visa PDF…", self.import_visa_pdf,
+             "Extract multiple visas from a PDF, check against your candidate sheet, and review before importing"),
+            ("📊 Import Sheet…", self.import_file, "Import people from an Excel or CSV spreadsheet"),
+        ):
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side="left", padx=(0, 3))
             Tooltip(b, tp)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=5, pady=2)
-        for text, cmd, tp in (("👤 Candidate info", self.show_candidate_info,
-                               "Show the selected candidate's row from your candidate sheet"),
-                              ("📝 Log contact…", self.log_contact,
-                               "Log a follow-up contact for the selected person(s) (Ctrl+L)")):
+        for text, cmd, tp in (
+            ("👤 Candidate info", self.show_candidate_info, "Show the selected candidate's row from your candidate sheet"),
+            ("📝 Log contact…", self.log_contact, "Log a follow-up contact for the selected person(s) (Ctrl+L)"),
+        ):
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side="left", padx=(0, 3))
             Tooltip(b, tp)
         ttk.Button(bar, text="⋯ More", command=lambda: self._menu_button(more)).pack(side="right")
         ttk.Button(bar, text="Export ▾", command=lambda: self._menu_button(export)).pack(side="right", padx=4)
 
-        # -- filter chips & group picker -----------------------------------------------------------
+    def _build_filters(self, parent: ttk.Frame) -> None:
         self.chip_bar = ttk.Frame(parent)
         self.chip_bar.pack(fill="x", pady=(4, 2))
         self.chips: dict[str, ttk.Button] = {}
@@ -377,13 +375,13 @@ class VisaTracker(Tool):
         self.group_var = tk.StringVar(value=ALL_GROUPS)
         self.group_box = ttk.Combobox(self.chip_bar, textvariable=self.group_var, state="readonly", width=15, values=[ALL_GROUPS])
         self.group_box.pack(side="right")
-        self.group_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.group_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
         self.nat_var = tk.StringVar(value=ALL_NATIONALITIES)
         self.nat_box = ttk.Combobox(self.chip_bar, textvariable=self.nat_var, state="readonly", width=16, values=[ALL_NATIONALITIES])
         self.nat_box.pack(side="right", padx=(0, 4))
-        self.nat_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.nat_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
 
-        # -- main split: list (left) | detail panel (right) ----------------------------------------
+    def _build_main_panes(self, parent: ttk.Frame) -> None:
         paned = ttk.PanedWindow(parent, orient="horizontal")
         paned.pack(fill="both", expand=True, pady=(3, 0))
         lf = ttk.Frame(paned)
@@ -393,7 +391,7 @@ class VisaTracker(Tool):
         self.table.pack(fill="both", expand=True)
         self.table.tag_colors(overdue="err", critical="err", urgent="warn", soon="info", ok="fg", nodate="muted",
                               arrived="muted", cancelled="muted", missed="muted")
-        self.table.tree.bind("<Delete>", lambda e: self.delete_selected())
+        self.table.tree.bind("<Delete>", lambda _e: self.delete_selected())
         self.table.menu.add_separator()
         self.table.menu.add_command(label="Log contact…", command=self.log_contact)
         self.table.menu.add_command(label="👤 Candidate info…", command=self.show_candidate_info)
@@ -405,7 +403,6 @@ class VisaTracker(Tool):
         paned.add(right, weight=2)
         self.detail = ttk.Frame(right)
         self.detail.pack(fill="both", expand=True)
-        self.refresh()
 
     def _retry_store(self) -> None:
         self.store, self.store_error = None, ""
@@ -418,8 +415,8 @@ class VisaTracker(Tool):
         finally:
             try:
                 menu.grab_release()
-            except Exception:
-                _log.debug("ignored error", exc_info=True)
+            except tk.TclError:
+                log.debug("ignored grab_release error", exc_info=True)
 
     # ------------------------------------------------------------------ candidate info pop-up
     def show_candidate_info(self) -> None:
@@ -575,6 +572,13 @@ class VisaTracker(Tool):
             return
         many = len(self._ids())
         today, pol = self.today(), self.policy()
+        self._render_detail_header(d, p, many, today, pol)
+        self._render_detail_actions(d, p)
+        if many == 1:
+            self._render_detail_alerts(d, p, today, pol)
+        self._render_detail_tabs(d, p)
+
+    def _render_detail_header(self, d: ttk.Frame, p: V.Person, many: int, today: dt.date, pol: V.Policy) -> None:
         lvl, n = V.level_of(p, today, pol), V.days_left(p, today, pol)
         ttk.Label(d, text=p.name, style="H2.TLabel", wraplength=400).pack(anchor="w")
         sub = " · ".join(x for x in (p.position, p.nationality, p.group) if x)
@@ -593,13 +597,15 @@ class VisaTracker(Tool):
             window = "fixed date" if p.visa_deadline else f"issued {self.fmt(V.to_date(p.visa_issue))} + {p.visa_days or pol.default_days} days"
             ttk.Label(d, text=f"Last entry: {self.fmt(dl)}  ({window})", style="Muted.TLabel", wraplength=400).pack(anchor="w")
 
-        # Grouped action rows (DocPacker-style separators & tooltips)
+    def _render_detail_actions(self, d: ttk.Frame, p: V.Person) -> None:
         bar = ttk.Frame(d)
         bar.pack(fill="x", pady=(8, 2))
-        for text, cmd, tp in (("📞 Spoke", lambda: self.quick_log("call", "reached"), "Log a call where you reached the person"),
-                              ("📵 No answer", lambda: self.quick_log("call", "no_answer"), "Log a call nobody answered (retry soon)"),
-                              ("💬 Sent", lambda: self.quick_log("whatsapp", "sent"), "Log a WhatsApp message you sent"),
-                              ("📝 Log…  Ctrl+L", self.log_contact, "Write a full entry: how, result, note, next reminder")):
+        for text, cmd, tp in (
+            ("📞 Spoke", lambda: self.quick_log("call", "reached"), "Log a call where you reached the person"),
+            ("📵 No answer", lambda: self.quick_log("call", "no_answer"), "Log a call nobody answered (retry soon)"),
+            ("💬 Sent", lambda: self.quick_log("whatsapp", "sent"), "Log a WhatsApp message you sent"),
+            ("📝 Log…  Ctrl+L", self.log_contact, "Write a full entry: how, result, note, next reminder"),
+        ):
             tip(ttk.Button(bar, text=text, command=cmd, style="Tiny.TButton"), tp).pack(side="left", padx=1)
         bar2 = ttk.Frame(d)
         bar2.pack(fill="x", pady=2)
@@ -613,13 +619,14 @@ class VisaTracker(Tool):
         ttk.Button(bar2, text="👤 Candidate info", style="Tiny.TButton", command=self.show_candidate_info).pack(side="left", padx=1)
         ttk.Button(bar2, text="✏ Edit", style="Tiny.TButton", command=self.edit_person).pack(side="left", padx=1)
 
-        if many == 1:
-            for issue in V.issues(p, today, pol)[:6]:
-                icon, style = {"err": ("⛔", "Err.TLabel"), "warn": ("⚠", "Warn.TLabel")}.get(issue.level, ("ℹ", "Muted.TLabel"))
-                ttk.Label(d, text=f"{icon} {issue.text}", style=style, wraplength=400, justify="left").pack(anchor="w", pady=1)
-            for t in V.todo(p, today, pol):
-                ttk.Label(d, text=f"📌 {t}", style="Info.TLabel", wraplength=400, justify="left").pack(anchor="w", pady=1)
+    def _render_detail_alerts(self, d: ttk.Frame, p: V.Person, today: dt.date, pol: V.Policy) -> None:
+        for issue in V.issues(p, today, pol)[:6]:
+            icon, style = {"err": ("⛔", "Err.TLabel"), "warn": ("⚠", "Warn.TLabel")}.get(issue.level, ("ℹ", "Muted.TLabel"))
+            ttk.Label(d, text=f"{icon} {issue.text}", style=style, wraplength=400, justify="left").pack(anchor="w", pady=1)
+        for t in V.todo(p, today, pol):
+            ttk.Label(d, text=f"📌 {t}", style="Info.TLabel", wraplength=400, justify="left").pack(anchor="w", pady=1)
 
+    def _render_detail_tabs(self, d: ttk.Frame, p: V.Person) -> None:
         tabs = ttk.Frame(d)
         tabs.pack(fill="x", pady=(10, 4))
         for key, label in TABS:
@@ -948,7 +955,7 @@ class VisaTracker(Tool):
             return
         try:
             pages = self.app.renderer.page_count(path)
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             error(self.frame, f"Could not open {Path(path).name}: {exc}")
             return
         if pages <= 1:
@@ -1091,7 +1098,7 @@ class VisaTracker(Tool):
     def _import_visa_pdf_path(self, path: str) -> VisaPdfImportDialog:
         return VisaPdfImportDialog(self, path, self._do_visa_pdf_import)
 
-    def _do_visa_pdf_import(self, source: str, items: list[VisaImportItem], attach_pages: bool) -> None:
+    def _build_imported_people(self, items: list[VisaImportItem]) -> tuple[list[V.Person], list[tuple[str, str, int]]]:
         people: list[V.Person] = []
         page_by_key: list[tuple[str, str, int]] = []
         for it in items:
@@ -1120,19 +1127,15 @@ class VisaTracker(Tool):
             )
             people.append(p)
             page_by_key.append((p.passport_no, p.name, it.page))
-        try:
-            added, updated, skipped = self.store.merge_people(people, mode="update", label="Import visas from PDF")
-        except V.VisaError as exc:
-            error(self.frame, str(exc))
-            return
+        return people, page_by_key
 
-        if not attach_pages:
-            msg = f"Imported from PDF: {added} added, {updated} updated."
-            self.log(msg, "ok")
-            info(self.frame, msg + ("\n\nCtrl+Z undoes the import." if added or updated else ""))
-            return
-
-        # Resolve stored person IDs for attaching each individual visa page
+    def _attach_imported_visa_pages(
+        self,
+        source: str,
+        page_by_key: list[tuple[str, str, int]],
+        added: int,
+        updated: int,
+    ) -> None:
         attach_jobs: list[tuple[str, int, Path]] = []
         for pp, nm, pg in page_by_key:
             target = self.store.find_passport(pp) if pp else None
@@ -1144,14 +1147,14 @@ class VisaTracker(Tool):
         cmd = str(self.settings.get("ocr.libreoffice_cmd", "") or "")
         src_name = Path(source).name
 
-        def work(job):
+        def work(_job):
             done_list: list[tuple[str, int, str]] = []
             errors_list: list[str] = []
             for pid, pg, dest in attach_jobs:
                 try:
                     out_path = visa_files.extract_pages(source, [pg], dest, {}, cmd)
                     done_list.append((pid, pg, out_path))
-                except Exception as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     errors_list.append(f"p.{pg + 1}: {exc}")
             return done_list, errors_list
 
@@ -1170,6 +1173,22 @@ class VisaTracker(Tool):
 
         self.app.jobs.submit(work, "Attaching extracted visa pages", tool=self.id, on_done=done,
                              on_error=lambda m: error(self.frame, m), serial_key="visa.cut")
+
+    def _do_visa_pdf_import(self, source: str, items: list[VisaImportItem], attach_pages: bool) -> None:
+        people, page_by_key = self._build_imported_people(items)
+        try:
+            added, updated, _skipped = self.store.merge_people(people, mode="update", label="Import visas from PDF")
+        except V.VisaError as exc:
+            error(self.frame, str(exc))
+            return
+
+        if not attach_pages:
+            msg = f"Imported from PDF: {added} added, {updated} updated."
+            self.log(msg, "ok")
+            info(self.frame, msg + ("\n\nCtrl+Z undoes the import." if added or updated else ""))
+            return
+
+        self._attach_imported_visa_pages(source, page_by_key, added, updated)
 
     # ------------------------------------------------------------------ files dropped / chosen
     def accept_files(self, paths: list[str]) -> None:
@@ -1274,10 +1293,13 @@ class VisaTracker(Tool):
             self.app.notify(f"Restored {n} people.", "ok")
 
     def _typing(self) -> bool:
+        focus_get = getattr(self.app.root, "focus_get", None)
+        if focus_get is None:
+            return False
         try:
-            w = self.app.root.focus_get()
+            w = focus_get()
             return w is not None and w.winfo_class() in ("TEntry", "Entry", "Text", "TCombobox", "TSpinbox")
-        except Exception:
+        except tk.TclError:
             return False
 
     def undo(self) -> None:

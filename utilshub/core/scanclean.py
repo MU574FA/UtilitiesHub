@@ -20,19 +20,13 @@ from typing import Callable
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
-from .imaging import FITZ_LOCK, IMAGE_EXTS, open_rgb, rotate_cw
+from ._pdf_backend import FITZ_LOCK, fitz
+from .imaging import IMAGE_EXTS, open_rgb, rotate_cw
 
 try:
     import numpy as np
 except ImportError:
     np = None
-try:
-    import pymupdf as fitz
-except ImportError:
-    try:
-        import fitz  # type: ignore
-    except ImportError:
-        fitz = None
 
 log = logging.getLogger(__name__)
 
@@ -210,7 +204,7 @@ def content_box(img: Image.Image, margin: float = 0.015, side: int = 800) -> tup
         if area > 0.97 or area < 0.15:                          # nothing to trim, or the detection is not to be trusted
             return None, dark_edges
         return (left, top, right, bottom), dark_edges
-    except Exception:
+    except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
         log.exception("content_box failed")
         return None, False
 
@@ -253,7 +247,8 @@ def analyse_image(img: Image.Image, spec: CleanSpec | None = None, cfg=None, sid
     if cfg is not None and getattr(cfg, "enabled", True):
         try:
             ana.rot = ocr.detect_rotation(work, cfg)
-        except Exception:
+        except (OSError, ValueError, RuntimeError, LookupError):
+            log.debug("detect_rotation failed", exc_info=True)
             ana.rot = 0
     work = rotate_cw(work, ana.rot)
     if _doc_like(work):
@@ -511,6 +506,28 @@ def _drop(spec: CleanSpec, ana: PageAnalysis | None, edit: PageEdit | None, tota
     return bool(spec.drop_blank and ana and ana.blank and total > 1)
 
 
+def _clean_images(src: Path, out_path: Path, spec: CleanSpec, edits: dict[int, PageEdit],
+                  cancelled: Callable[[], bool] | None, progress: Callable[[int, int, str], None] | None,
+                  res: CleanResult, analysis_for: Callable[[int, Image.Image], PageAnalysis]) -> None:
+    n = res.pages_in
+    frames: list[Image.Image] = []
+    for i in range(n):
+        if cancelled and cancelled():
+            raise CleanError("Cancelled")
+        if progress:
+            progress(i, n, f"{src.name} page {i + 1}")
+        img = load_page(src, i)
+        ana = analysis_for(i, img)
+        if _drop(spec, ana, edits.get(i), n):
+            res.dropped.append(i)
+            continue
+        frames.append(process_page(img, spec, ana, edits.get(i)))
+    if not frames:
+        raise CleanError("Every page looked blank - nothing was written")
+    save_images(frames, out_path, spec.jpeg_quality)
+    res.pages_out = len(frames)
+
+
 def clean_file(src: str | Path, out_path: str | Path, spec: CleanSpec, analyses: list[PageAnalysis] | None = None,
                edits: dict[int, PageEdit] | None = None, cfg=None,
                cancelled: Callable[[], bool] | None = None,
@@ -521,36 +538,55 @@ def clean_file(src: str | Path, out_path: str | Path, spec: CleanSpec, analyses:
     n = page_total(src)
     res = CleanResult(str(src), str(out_path), pages_in=n, bytes_in=src.stat().st_size)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    kind = _kind(src)
 
     def analysis_for(i: int, img: Image.Image) -> PageAnalysis:
         if analyses and i < len(analyses):
             return analyses[i]
         return analyse_image(img, spec, cfg)
 
-    if kind == "image":
-        frames: list[Image.Image] = []
-        for i in range(n):
-            if cancelled and cancelled():
-                raise CleanError("Cancelled")
-            if progress:
-                progress(i, n, f"{src.name} page {i + 1}")
-            img = load_page(src, i)
-            ana = analysis_for(i, img)
-            if _drop(spec, ana, edits.get(i), n):
-                res.dropped.append(i)
-                continue
-            frames.append(process_page(img, spec, ana, edits.get(i)))
-        if not frames:
-            raise CleanError("Every page looked blank - nothing was written")
-        save_images(frames, out_path, spec.jpeg_quality)
-        res.pages_out = len(frames)
+    if _kind(src) == "image":
+        _clean_images(src, out_path, spec, edits, cancelled, progress, res, analysis_for)
     else:
         _clean_pdf(src, out_path, spec, analyses, edits, cfg, cancelled, progress, res, analysis_for)
     res.bytes_out = out_path.stat().st_size
     if res.dropped:
         res.notes.append(f"left out {len(res.dropped)} blank page(s)")
     return res
+
+
+def _copy_native_pdf_page(doc_out, src: Path, index: int, edit: PageEdit | None) -> None:
+    with FITZ_LOCK, fitz.open(src) as doc_in:
+        doc_out.insert_pdf(doc_in, from_page=index, to_page=index)
+        if edit and edit.rot:
+            pg = doc_out[len(doc_out) - 1]
+            pg.set_rotation((pg.rotation + edit.rot) % 360)
+
+
+def _append_cleaned_pdf_page(doc_out, src: Path, index: int, spec: CleanSpec, edit: PageEdit | None,
+                             res: CleanResult, analysis_for: Callable[[int, Image.Image], PageAnalysis]) -> None:
+    img = load_page(src, index, dpi=spec.dpi)
+    ana = analysis_for(index, img)
+    if _drop(spec, ana, edit, res.pages_in):
+        res.dropped.append(index)
+        return
+    clean = process_page(img, spec, ana, edit)
+    data, _fmt = encode_page(clean, spec.jpeg_quality)
+    with FITZ_LOCK:
+        page = doc_out.new_page(width=clean.width * 72.0 / spec.dpi, height=clean.height * 72.0 / spec.dpi)
+        page.insert_image(page.rect, stream=data)
+
+
+def _finalize_searchable_pdf(tmp: Path, out_path: Path, cfg, res: CleanResult) -> bool:
+    from . import ocr, pdfops
+    try:
+        pdfops.make_searchable(tmp, out_path, cfg)
+        res.notes.append("made searchable")
+        tmp.unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError, RuntimeError, ocr.OcrUnavailable) as exc:
+        log.debug("make_searchable failed for %s", out_path, exc_info=True)
+        res.notes.append(f"could not make it searchable ({exc})")
+        return False
 
 
 def _clean_pdf(src: Path, out_path: Path, spec: CleanSpec, analyses, edits, cfg, cancelled, progress,
@@ -571,22 +607,9 @@ def _clean_pdf(src: Path, out_path: Path, spec: CleanSpec, analyses, edits, cfg,
             native = spec.keep_text_pages and (analyses[i].native if analyses and i < len(analyses)
                                               else pdf_page_is_native(src, i))
             if native and (edit is None or edit.keep is not False):
-                with FITZ_LOCK, fitz.open(src) as doc_in:
-                    doc_out.insert_pdf(doc_in, from_page=i, to_page=i)
-                    if edit and edit.rot:
-                        pg = doc_out[len(doc_out) - 1]
-                        pg.set_rotation((pg.rotation + edit.rot) % 360)
-                continue
-            img = load_page(src, i, dpi=spec.dpi)
-            ana = analysis_for(i, img)
-            if _drop(spec, ana, edit, n):
-                res.dropped.append(i)
-                continue
-            clean = process_page(img, spec, ana, edit)
-            data, _fmt = encode_page(clean, spec.jpeg_quality)
-            with FITZ_LOCK:
-                page = doc_out.new_page(width=clean.width * 72.0 / spec.dpi, height=clean.height * 72.0 / spec.dpi)
-                page.insert_image(page.rect, stream=data)
+                _copy_native_pdf_page(doc_out, src, i, edit)
+            else:
+                _append_cleaned_pdf_page(doc_out, src, i, spec, edit, res, analysis_for)
         if not len(doc_out):
             raise CleanError("Every page looked blank - nothing was written")
         res.pages_out = len(doc_out)
@@ -595,15 +618,8 @@ def _clean_pdf(src: Path, out_path: Path, spec: CleanSpec, analyses, edits, cfg,
     finally:
         with FITZ_LOCK:
             doc_out.close()
-    if spec.searchable and cfg is not None:
-        from . import pdfops
-        try:
-            pdfops.make_searchable(tmp, out_path, cfg)
-            res.notes.append("made searchable")
-            tmp.unlink(missing_ok=True)
-            return
-        except Exception as exc:
-            res.notes.append(f"could not make it searchable ({exc})")
+    if spec.searchable and cfg is not None and _finalize_searchable_pdf(tmp, out_path, cfg, res):
+        return
     os.replace(tmp, out_path)
 
 

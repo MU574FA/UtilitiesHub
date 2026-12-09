@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import re
 from dataclasses import replace
@@ -12,7 +13,7 @@ from .pdfops import COMPRESSION_LEVELS, fitz
 from .readers import DocInfo
 from .templates import render, render_line
 
-_log = __import__("logging").getLogger(__name__)
+_log = logging.getLogger(__name__)
 
 
 def custom_keys(labels: list[str]) -> dict[str, str]:
@@ -65,8 +66,8 @@ def compress_at_least(path: str, level: int, target_bytes: int = 0) -> int:
             if dpi and hasattr(doc, "rewrite_images"):
                 try:
                     doc.rewrite_images(dpi_threshold=dpi + 40, dpi_target=dpi, quality=q or 90)
-                except Exception:
-                    _log.debug("ignored error", exc_info=True)
+                except (RuntimeError, ValueError, OSError):
+                    _log.debug("rewrite_images failed during compress_at_least", exc_info=True)
             doc.save(tmp, garbage=4, deflate=True, clean=True)
         new = os.path.getsize(tmp)
         if new <= size:

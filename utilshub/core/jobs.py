@@ -51,8 +51,11 @@ class UiBridge:
             pass
         try:
             self.root.after(self.interval, self._poll)
-        except Exception:
-            pass                                       # window already destroyed
+        except (AttributeError, RuntimeError, OSError) as exc:
+            log.debug("UI poll stopped: %s", exc)
+        except Exception as exc:
+            if exc.__class__.__name__ != "TclError":
+                log.debug("Unexpected error scheduling UI poll", exc_info=True)
 
 
 @dataclass
@@ -104,7 +107,7 @@ class JobRunner:
         """Change how many jobs run at once (takes effect for new work)."""
         try:
             self.pool._max_workers = max(1, int(workers))          # ThreadPoolExecutor starts threads lazily up to this
-        except Exception:
+        except (TypeError, ValueError, AttributeError):
             log.debug("could not resize the job pool", exc_info=True)
 
     def on_change(self, callback: Callable[[Job], None]) -> None:
@@ -188,9 +191,17 @@ class JobRunner:
             def drop() -> None:
                 self.jobs.pop(job_id, None)
                 self._progress_cbs.pop(job_id, None)
+            root = getattr(self.bridge, "root", None)
+            if root is None:
+                drop()
+                return
             try:
-                self.bridge.root.after(30_000, drop)
-            except Exception:
+                root.after(30_000, drop)
+            except (AttributeError, RuntimeError, OSError):
+                drop()
+            except Exception as exc:
+                if exc.__class__.__name__ != "TclError":
+                    log.debug("Could not schedule job cleanup; dropping immediately", exc_info=True)
                 drop()
 
     def shutdown(self) -> None:

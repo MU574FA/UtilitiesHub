@@ -4,28 +4,42 @@ transliterate to English, check multiple similar candidates in an Excel sheet, a
 from __future__ import annotations
 
 import itertools
+import logging
 import re
 import tkinter as tk
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, ttk
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from ..core import badges as B
 from ..core import llm, ocr
-from ..core.candidate_lookup import SheetSource, resolve_tool_sheet_sources
 from ..core.fileops import predicted_name, transfer
 from ..core.schema import Opt
-from ..core.sheets import SheetError
 from ..core.system import open_path, reveal
 from ..core.textutil import parse_ext_list
 from ..core.watcher import FolderWatcher
 from ..ui.autocomplete import attach as autocomplete
 from ..ui.viewer import PageViewer
-from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, copy_to_clipboard, error, info, modal, style_text
+from ..ui.widgets import (
+    DataTable,
+    FolderEntry,
+    Tooltip,
+    confirm,
+    copy_to_clipboard,
+    error,
+    info,
+    init_sashes,
+    modal,
+    set_tab_label,
+    style_text,
+)
 from .base import Command, Tool
 
+if TYPE_CHECKING:
+    from ..core.candidate_lookup import SheetSource
+
+_log = logging.getLogger(__name__)
 _ids = itertools.count(1)
 
 CSV_HEADERS = [
@@ -62,6 +76,9 @@ class BadgeExtractor(Tool):
     order = 48
     input_path_key = "input_folder"
     output_path_key = "output_folder"
+    sheet_prefix = "badge_extractor"
+    sheet_col_key = "info_search_column"
+    sheet_label = "Badge Extractor sheet"
     description = (
         "Watch a folder for ID badges: extract Arabic name, job title, and badge number, "
         "transliterate to English, check multiple similar Excel matches, and rename after review."
@@ -163,6 +180,32 @@ class BadgeExtractor(Tool):
 
     # ------------------------------------------------------------------ UI
     def build(self, parent: ttk.Frame) -> None:
+        self._init_folder_vars()
+        self._build_toolbar(parent)
+        self._build_folders_drawer(parent)
+        self._build_status_bar(parent)
+
+        self._h_panes = ttk.PanedWindow(parent, orient="horizontal")
+        self._h_panes.pack(fill="both", expand=True)
+        self._left_panes = ttk.PanedWindow(self._h_panes, orient="vertical")
+        self._h_panes.add(self._left_panes, weight=4)
+        self._build_queue_pane(self._left_panes)
+        self._build_preview_pane(self._left_panes)
+
+        right = ttk.Frame(self._h_panes)
+        self._h_panes.add(right, weight=5)
+        self._build_save_bar(right)
+        self._build_form_pane(right)
+        self._build_matches_pane(right)
+
+        init_sashes(self._h_panes, lambda p: (int(p.winfo_width() * 0.44),) if p.winfo_width() > 200 else (), delay_ms=80)
+        init_sashes(self._left_panes, lambda p: (int(p.winfo_height() * 0.38),) if p.winfo_height() > 200 else (), delay_ms=80)
+
+        for it in self.items.values():
+            self._upsert_queue_row(it)
+        self._refresh_status()
+
+    def _init_folder_vars(self) -> None:
         self.in_var = tk.StringVar(value=str(self.get("input_folder") or ""))
         self.out_var = tk.StringVar(value=str(self.get("output_folder") or ""))
         self.cv_var = tk.StringVar(value=str(self.get("cv_folder") or ""))
@@ -173,7 +216,7 @@ class BadgeExtractor(Tool):
         self.out_var.trace_add("write", lambda *_: (self.put("output_folder", self.out_var.get().strip()), self._refresh_status()))
         self.cv_var.trace_add("write", lambda *_: self.put("cv_folder", self.cv_var.get().strip()))
 
-        # 1. Clean 1-row primary action bar
+    def _build_toolbar(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(0, 4))
         self.watch_btn = ttk.Button(bar, text="▶ Start watching", style="Accent.TButton", command=self.toggle_watching)
@@ -211,7 +254,7 @@ class BadgeExtractor(Tool):
         self.undo_btn.pack(side="right", padx=(0, 4))
         Tooltip(self.undo_btn, "Undo last saved badge (Ctrl+Z)")
 
-        # 2. Collapsible Folders drawer (open if folders are unset, collapsed otherwise)
+    def _build_folders_drawer(self, parent: ttk.Frame) -> None:
         self._folders_frame = ttk.LabelFrame(parent, text="Folders", padding=(8, 4))
         self._folders_frame.columnconfigure(1, weight=1)
         self._folders_frame.columnconfigure(3, weight=1)
@@ -238,7 +281,7 @@ class BadgeExtractor(Tool):
         if self._folders_open:
             self._folders_frame.pack(fill="x", pady=(0, 4))
 
-        # 3. Compact status bar
+    def _build_status_bar(self, parent: ttk.Frame) -> None:
         self._status_bar = ttk.Frame(parent)
         self._status_bar.pack(fill="x", pady=(0, 6))
         self.watch_badge = ttk.Label(self._status_bar, text="Idle", style="Badge.TLabel")
@@ -249,16 +292,9 @@ class BadgeExtractor(Tool):
         self.folders_summary_lbl.pack(side="right")
         Tooltip(self.folders_summary_lbl, self._folders_tooltip)
 
-        # 4. Main Workspace: Left (Queue + Preview) | Right (Review & Edit + Matches/Raw Tabs + Pinned Save Bar)
-        self._h_panes = ttk.PanedWindow(parent, orient="horizontal")
-        self._h_panes.pack(fill="both", expand=True)
-
-        # ---- Left Column: Vertical split between Queue (top) and Badge Preview (bottom)
-        self._left_panes = ttk.PanedWindow(self._h_panes, orient="vertical")
-        self._h_panes.add(self._left_panes, weight=4)
-
-        queue_frame = ttk.Frame(self._left_panes)
-        self._left_panes.add(queue_frame, weight=2)
+    def _build_queue_pane(self, left_panes: ttk.PanedWindow) -> None:
+        queue_frame = ttk.Frame(left_panes)
+        left_panes.add(queue_frame, weight=2)
         self.table = DataTable(
             queue_frame,
             [
@@ -284,8 +320,9 @@ class BadgeExtractor(Tool):
         ttk.Button(qbar, text="Clear done", style="Tiny.TButton", command=self.clear_done).pack(side="left")
         ttk.Button(qbar, text="Clear all", style="Tiny.TButton", command=self.clear_all).pack(side="right")
 
-        prev_box = ttk.LabelFrame(self._left_panes, text="Badge Preview", padding=(6, 4))
-        self._left_panes.add(prev_box, weight=3)
+    def _build_preview_pane(self, left_panes: ttk.PanedWindow) -> None:
+        prev_box = ttk.LabelFrame(left_panes, text="Badge Preview", padding=(6, 4))
+        left_panes.add(prev_box, weight=3)
 
         pbar = ttk.Frame(prev_box)
         pbar.pack(fill="x", pady=(0, 4))
@@ -325,10 +362,7 @@ class BadgeExtractor(Tool):
         self.viewer.pack(fill="both", expand=True)
         self.viewer.clear("Add or select a badge to preview")
 
-        # ---- Right Column: Review & Edit + Tabbed Inspector + Pinned Save Bar
-        right = ttk.Frame(self._h_panes)
-        self._h_panes.add(right, weight=5)
-
+    def _build_save_bar(self, right: ttk.Frame) -> None:
         # Pack bottom action bar FIRST so it always stays pinned and visible
         sbar = ttk.Frame(right)
         sbar.pack(side="bottom", fill="x", pady=(4, 0))
@@ -347,7 +381,7 @@ class BadgeExtractor(Tool):
         ttk.Button(sbar, text="Skip", command=self.skip_current).pack(side="right", padx=(0, 6))
         ttk.Separator(right, orient="horizontal").pack(side="bottom", fill="x", pady=(6, 2))
 
-        # Review & Edit Card (spacious, cleanly aligned, uncrowded)
+    def _build_form_pane(self, right: ttk.Frame) -> None:
         form_box = ttk.LabelFrame(right, text="Review & Edit", padding=(8, 5))
         form_box.pack(fill="x", pady=(0, 4))
         form_box.columnconfigure(1, weight=1)
@@ -365,7 +399,6 @@ class BadgeExtractor(Tool):
             "badge_no": self.badge_var,
         }
 
-        # Row 0: Arabic Name
         ttk.Label(form_box, text="Arabic Name:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
         ar_row = ttk.Frame(form_box)
         ar_row.grid(row=0, column=1, sticky="ew", pady=3)
@@ -377,7 +410,6 @@ class BadgeExtractor(Tool):
         swap_btn.grid(row=0, column=1, padx=(4, 0))
         Tooltip(swap_btn, "Swap Arabic Name (Line 1) and Job Title (Line 2)")
 
-        # Row 1: English Name (Transliteration)
         ttk.Label(form_box, text="English Name:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         en_row = ttk.Frame(form_box)
         en_row.grid(row=1, column=1, sticky="ew", pady=3)
@@ -392,7 +424,6 @@ class BadgeExtractor(Tool):
         ai_btn.grid(row=0, column=2, padx=(4, 0))
         Tooltip(ai_btn, "Transliterate using AI")
 
-        # Row 2: Job Title + Badge # paired on one row
         ttk.Label(form_box, text="Job Title:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
         jb_row = ttk.Frame(form_box)
         jb_row.grid(row=2, column=1, sticky="ew", pady=3)
@@ -406,15 +437,12 @@ class BadgeExtractor(Tool):
         self.badge_entry.grid(row=0, column=2, sticky="ew")
         autocomplete(self.badge_entry, "badge_extractor.badge_no")
 
-        # Row 3: Auto-hiding duplicate badge warning
         self.dup_lbl = ttk.Label(form_box, text="", style="Warn.TLabel")
         self.dup_lbl.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
         self.dup_lbl.grid_remove()
 
-        # Row 4: Divider
         ttk.Separator(form_box, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 6))
 
-        # Row 5: Filename Template + compact "+ Field ▾" menu
         ttk.Label(form_box, text="Filename:").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=2)
         tpl_row = ttk.Frame(form_box)
         tpl_row.grid(row=5, column=1, sticky="ew", pady=2)
@@ -427,20 +455,18 @@ class BadgeExtractor(Tool):
         self._tok_btn = ttk.Button(tpl_row, text="+ Field ▾", style="Tiny.TButton", command=self._show_token_menu)
         self._tok_btn.grid(row=0, column=1, padx=(4, 0))
 
-        # Row 6: Live Output Filename Preview
         ttk.Label(form_box, text="Output:", style="Muted.TLabel").grid(row=6, column=0, sticky="nw", padx=(0, 8), pady=(3, 0))
         self.preview_lbl = ttk.Label(form_box, text="—", style="H3.TLabel", wraplength=420, justify="left")
         self.preview_lbl.grid(row=6, column=1, sticky="ew", pady=(3, 0))
         form_box.bind("<Configure>", lambda e: self.preview_lbl.configure(wraplength=max(220, e.width - 110)))
 
-        # Bind live field updates
         self.ar_var.trace_add("write", lambda *_: self._on_ar_changed())
         self.en_var.trace_add("write", lambda *_: self._on_field_changed("en_name"))
         self.job_var.trace_add("write", lambda *_: self._on_field_changed("job_title"))
         self.badge_var.trace_add("write", lambda *_: self._on_field_changed("badge_no"))
         self.tpl_var.trace_add("write", lambda *_: self._on_template_changed())
 
-        # Tabbed Inspector: Excel Matches | Raw OCR
+    def _build_matches_pane(self, right: ttk.Frame) -> None:
         self.detail_nb = ttk.Notebook(right)
         self.detail_nb.pack(fill="both", expand=True)
 
@@ -509,28 +535,6 @@ class BadgeExtractor(Tool):
         style_text(self.frame, self.raw_text)
         self._bind_raw_assign_menu()
 
-        parent.after(80, self._init_sashes)
-
-        # Populate any items added before UI was built
-        for it in self.items.values():
-            self._upsert_queue_row(it)
-        self._refresh_status()
-
-    def _init_sashes(self) -> None:
-        if not self.built:
-            return
-        try:
-            if self._h_panes.winfo_exists():
-                w = self._h_panes.winfo_width()
-                if w > 200:
-                    self._h_panes.sashpos(0, int(w * 0.44))
-            if self._left_panes.winfo_exists():
-                h = self._left_panes.winfo_height()
-                if h > 200:
-                    self._left_panes.sashpos(0, int(h * 0.38))
-        except Exception:
-            pass
-
     def _toggle_folders(self) -> None:
         self._folders_open = not self._folders_open
         if self._folders_open:
@@ -591,10 +595,7 @@ class BadgeExtractor(Tool):
             m.grab_release()
 
     def _set_tab_label(self, tab: ttk.Frame, text: str) -> None:
-        try:
-            self.detail_nb.tab(tab, text=text)
-        except (tk.TclError, TypeError):
-            pass
+        set_tab_label(self.detail_nb, tab, text)
 
     def _bind_raw_assign_menu(self) -> None:
         def popup(event) -> None:
@@ -677,14 +678,13 @@ class BadgeExtractor(Tool):
         self.add_paths(files)
 
     def pick_files(self) -> None:
-        exts = " ".join(f"*{e}" for e in sorted(B.IMAGE_EXTENSIONS))
-        paths = filedialog.askopenfilenames(
+        self.pick_files_into(
+            sorted(B.IMAGE_EXTENSIONS),
+            self.add_paths,
             title="Add badge images",
-            initialdir=self.input_dir(),
-            filetypes=[("Badge images", exts), ("All files", "*.*")],
+            type_label="Badge images",
+            file_dialog=filedialog,
         )
-        if paths:
-            self.add_paths(list(paths))
 
     def accept_files(self, paths: list[str]) -> None:
         self.add_paths(paths)
@@ -717,32 +717,96 @@ class BadgeExtractor(Tool):
         self._extract_items(new_items)
 
     # ------------------------------------------------------------------ OCR + Excel matching jobs
+    def candidate_sheet_sources(self, **kw) -> list[SheetSource]:
+        if kw.get("fallback_chain") is None:
+            chain: list[tuple[str, str, str]] = []
+            if bool(self.get("use_docpacker_sheet_fallback")):
+                chain.append(("docpacker", "info_name_column", "DocPacker sheet"))
+            chain.append(("candidate_lookup", "info_name_column", "Candidate Lookup sheet"))
+            kw["fallback_chain"] = chain
+        return super().candidate_sheet_sources(**kw)
+
     def _effective_sheets(self) -> list[SheetSource]:
         """Return all configured/fallback candidate `SheetSource`s."""
-        chain: list[tuple[str, str, str]] = []
-        if bool(self.get("use_docpacker_sheet_fallback")):
-            chain.append(("docpacker", "info_name_column", "DocPacker sheet"))
-        chain.append(("candidate_lookup", "info_name_column", "Candidate Lookup sheet"))
-        return resolve_tool_sheet_sources(
-            self.settings,
-            "badge_extractor",
-            col_key="info_search_column",
-            own_label="Badge Extractor sheet",
-            fallback_chain=chain,
-        )
+        return self.candidate_sheet_sources()
 
     def _effective_sheet(self) -> tuple[str, str, str, int]:
         """Return primary (sheet_path, tab, search_column, header_row), falling back if enabled."""
-        sources = self._effective_sheets()
-        if sources:
-            s = sources[0]
-            return (
-                s.path,
-                "*" if s.all_sheets else ", ".join(s.sheets),
-                ", ".join(s.columns),
-                s.header_row,
-            )
-        return ("", "", "", 1)
+        return self.candidate_sheet_config()
+
+    def _extract_batch_worker(
+        self,
+        job,
+        items: list[BadgeItem],
+        cfg,
+        langs: str,
+        crop_mode: str,
+        sources: list[SheetSource],
+        search_by: str,
+        thr: float,
+        max_m: int,
+    ) -> list[tuple]:
+        out = []
+        for idx, it in enumerate(items):
+            if job.cancelled:
+                break
+            job.progress(idx, len(items), it.path.name)
+            try:
+                data = B.extract_badge(it.path, cfg, languages=langs, crop_mode=crop_mode, rotation=it.rotation)
+                matches: list[B.CandidateMatch] = []
+                m_err = ""
+                if sources:
+                    matches, errs = B.search_badge_candidates_multi(
+                        sources,
+                        en_name=data.en_name,
+                        ar_name=data.ar_name,
+                        badge_no=data.badge_no,
+                        search_by=search_by,
+                        threshold=thr,
+                        limit=max_m,
+                    )
+                    if errs and not matches:
+                        m_err = errs[0]
+                out.append((it.id, data, matches, m_err, ""))
+            except Exception as exc:
+                out.append((it.id, None, [], "", str(exc)))
+        return out
+
+    def _apply_extracted_results(self, results) -> None:
+        first_ready: str | None = None
+        for iid, data, matches, m_err, err in results or []:
+            it = self.items.get(iid)
+            if it is None:
+                continue
+            if err:
+                it.status = "error"
+                it.error_msg = err
+                self.log(f"Badge OCR failed for {it.path.name}: {err}", "error")
+            elif data is not None:
+                it.ar_name = data.ar_name
+                it.en_name = data.en_name
+                it.job_title = data.job_title
+                it.badge_no = data.badge_no
+                it.raw_text = data.raw_text
+                it.ocr_source = data.ocr_source
+                it.warnings = list(data.warnings)
+                it.matches = matches
+                it.selected_match = matches[0] if matches else None
+                it.match_error = m_err
+                it.en_edited_manually = False
+                it.status = "pending"
+                if first_ready is None:
+                    first_ready = it.id
+                for w in data.warnings:
+                    self.log(w, "warn")
+            if self.built:
+                self._upsert_queue_row(it)
+        if self.built:
+            if self.current_id is None and first_ready:
+                self._select_item(first_ready)
+            elif self.current_id and self.current_id in self.items:
+                self._load_item_into_form(self.items[self.current_id])
+            self._refresh_status()
 
     def _extract_items(self, items: list[BadgeItem]) -> None:
         cfg = ocr.OcrConfig.from_settings(self.settings)
@@ -753,74 +817,11 @@ class BadgeExtractor(Tool):
         thr = max(0.30, min(1.0, int(self.get("similarity_threshold") or 55) / 100.0))
         max_m = max(1, int(self.get("max_matches") or 10))
 
-        def work(job):
-            out = []
-            for idx, it in enumerate(items):
-                if job.cancelled:
-                    break
-                job.progress(idx, len(items), it.path.name)
-                try:
-                    data = B.extract_badge(it.path, cfg, languages=langs, crop_mode=crop_mode, rotation=it.rotation)
-                    matches: list[B.CandidateMatch] = []
-                    m_err = ""
-                    if sources:
-                        matches, errs = B.search_badge_candidates_multi(
-                            sources,
-                            en_name=data.en_name,
-                            ar_name=data.ar_name,
-                            badge_no=data.badge_no,
-                            search_by=search_by,
-                            threshold=thr,
-                            limit=max_m,
-                        )
-                        if errs and not matches:
-                            m_err = errs[0]
-                    out.append((it.id, data, matches, m_err, ""))
-                except Exception as exc:
-                    out.append((it.id, None, [], "", str(exc)))
-            return out
-
-        def done(results) -> None:
-            first_ready: str | None = None
-            for iid, data, matches, m_err, err in results or []:
-                it = self.items.get(iid)
-                if it is None:
-                    continue
-                if err:
-                    it.status = "error"
-                    it.error_msg = err
-                    self.log(f"Badge OCR failed for {it.path.name}: {err}", "error")
-                elif data is not None:
-                    it.ar_name = data.ar_name
-                    it.en_name = data.en_name
-                    it.job_title = data.job_title
-                    it.badge_no = data.badge_no
-                    it.raw_text = data.raw_text
-                    it.ocr_source = data.ocr_source
-                    it.warnings = list(data.warnings)
-                    it.matches = matches
-                    it.selected_match = matches[0] if matches else None
-                    it.match_error = m_err
-                    it.en_edited_manually = False
-                    it.status = "pending"
-                    if first_ready is None:
-                        first_ready = it.id
-                    for w in data.warnings:
-                        self.log(w, "warn")
-                if self.built:
-                    self._upsert_queue_row(it)
-            if self.built:
-                if self.current_id is None and first_ready:
-                    self._select_item(first_ready)
-                elif self.current_id and self.current_id in self.items:
-                    self._load_item_into_form(self.items[self.current_id])
-                self._refresh_status()
-
         self.app.jobs.submit(
-            work,
+            lambda job: self._extract_batch_worker(job, items, cfg, langs, crop_mode, sources, search_by, thr, max_m),
             f"Extracting {len(items)} badge(s)",
             tool=self.id,
-            on_done=done,
+            on_done=self._apply_extracted_results,
             on_error=lambda m: self.built and error(self.frame, f"Badge extraction failed: {m}"),
             serial_key="badge_extractor.ocr",
         )
@@ -934,8 +935,8 @@ class BadgeExtractor(Tool):
                 rot = {0: it.rotation} if it.rotation else None
                 try:
                     self.viewer.show(it.path, rotations=rot)
-                except Exception:
-                    pass
+                except (tk.TclError, OSError, RuntimeError):
+                    _log.debug("badge viewer show failed", exc_info=True)
             self._populate_matches_tree(it)
             self._update_filename_preview()
             self._update_duplicate_warning()
@@ -1219,6 +1220,12 @@ class BadgeExtractor(Tool):
             self._update_filename_preview()
         self.app.notify(f"Applied candidate name: {chosen} ({m.percent}%)", "ok")
 
+    def _current_query_fields(self) -> tuple[str, str, str]:
+        it = self._current()
+        if self.built:
+            return self.en_var.get().strip(), self.ar_var.get().strip(), self.badge_var.get().strip()
+        return (it.en_name if it else ""), (it.ar_name if it else ""), (it.badge_no if it else "")
+
     def show_candidate_info(self) -> None:
         """DocPacker-style Candidate Info popup, enhanced to compare multiple similar matches with percentages."""
         it = self._current()
@@ -1227,9 +1234,7 @@ class BadgeExtractor(Tool):
             if confirm(self.frame, "No candidates spreadsheet is chosen yet.\n\nConfigure candidate Excel/CSV sheets now?"):
                 self.manage_sheets()
             return
-        en = self.en_var.get().strip() if self.built else (it.en_name if it else "")
-        ar = self.ar_var.get().strip() if self.built else (it.ar_name if it else "")
-        bn = self.badge_var.get().strip() if self.built else (it.badge_no if it else "")
+        en, ar, bn = self._current_query_fields()
         if not (en or ar or bn):
             info(self.frame, "Extract or type a name or badge number first.")
             return
@@ -1237,31 +1242,23 @@ class BadgeExtractor(Tool):
         thr = max(0.30, min(1.0, int(self.get("similarity_threshold") or 55) / 100.0))
         max_m = max(1, int(self.get("max_matches") or 10))
         hits, errs = B.search_badge_candidates_multi(
-            sources,
-            en_name=en,
-            ar_name=ar,
-            badge_no=bn,
-            search_by=search_by,
-            threshold=thr,
-            limit=max_m,
+            sources, en_name=en, ar_name=ar, badge_no=bn, search_by=search_by, threshold=thr, limit=max_m,
         )
         if errs and not hits:
             error(self.frame, "\n".join(errs))
             return
-
         if it is not None:
             it.matches = hits
             if self.built:
                 self._populate_matches_tree(it)
                 self._upsert_queue_row(it)
-
         src_desc = f"{len(sources)} sheets" if len(sources) > 1 else Path(sources[0].path).name
         if not hits:
-            query_lbl = en or ar or bn
-            info(self.frame, f"No similar rows for “{query_lbl}” were found in {src_desc} (threshold {int(thr * 100)}%).")
+            info(self.frame, f"No similar rows for “{en or ar or bn}” were found in {src_desc} (threshold {int(thr * 100)}%).")
             return
+        self._show_candidate_info_modal(en or ar or bn, hits, sources)
 
-        title_name = en or ar or bn
+    def _show_candidate_info_modal(self, title_name: str, hits: list[B.CandidateMatch], sources: list[SheetSource]) -> None:
         top, body = modal(self.frame, f"Candidate Info Check — {title_name}", 590, 0)
         top.transient(self.frame.winfo_toplevel())
         top.bind("<Escape>", lambda _e: top.destroy())
@@ -1270,24 +1267,8 @@ class BadgeExtractor(Tool):
         head_lbl = ttk.Label(body, textvariable=head, style="H3.TLabel", wraplength=550, justify="left")
         head_lbl.pack(anchor="w")
 
-        # Multi-match selector list (shows all similar names with their percentages!)
         active_idx = [0]
-        if len(hits) > 1:
-            ttk.Label(body, text=f"{len(hits)} similar candidates found — select one to inspect:",
-                      style="H3.TLabel").pack(anchor="w", pady=(6, 2))
-            cand_tree = ttk.Treeview(body, columns=("pct", "name", "source", "row", "by"), show="headings",
-                                     height=min(6, len(hits)), selectmode="browse")
-            for col, label, w in (("pct", "Match %", 65), ("name", "Candidate", 200), ("source", "Sheet / Tab", 140), ("row", "Row", 48), ("by", "Matched By", 90)):
-                cand_tree.heading(col, text=label)
-                cand_tree.column(col, width=w, stretch=(col == "name"))
-            for i, h in enumerate(hits):
-                src_name = Path(h.source_path).name if h.source_path else Path(sources[0].path).name
-                src_tab = f"{src_name} ({h.sheet})" if h.sheet else src_name
-                cand_tree.insert("", "end", iid=str(i), values=(f"{h.percent}%", h.name_value or h.matched_value, src_tab, h.row, h.matched_by))
-            cand_tree.pack(fill="x", pady=(0, 6))
-        else:
-            cand_tree = None
-
+        cand_tree = self._build_multi_match_selector(body, hits, sources) if len(hits) > 1 else None
         tree = ttk.Treeview(body, columns=("field", "value"), show="headings",
                             height=min(13, max(len(h.fields) for h in hits)), selectmode="browse")
         tree.heading("field", text="Field")
@@ -1309,11 +1290,7 @@ class BadgeExtractor(Tool):
                 tree.insert("", "end", values=(k, v))
 
         if cand_tree is not None:
-            def on_cand_sel(_e) -> None:
-                sel = cand_tree.selection()
-                if sel:
-                    show_hit(int(sel[0]))
-            cand_tree.bind("<<TreeviewSelect>>", on_cand_sel)
+            cand_tree.bind("<<TreeviewSelect>>", lambda _e: cand_tree.selection() and show_hit(int(cand_tree.selection()[0])))
             cand_tree.selection_set("0")
 
         def copy_row() -> None:
@@ -1335,31 +1312,46 @@ class BadgeExtractor(Tool):
         ttk.Button(bar, text="Close", command=top.destroy).pack(side="right")
         show_hit(0)
 
+    def _build_multi_match_selector(self, body: ttk.Frame, hits: list[B.CandidateMatch], sources: list[SheetSource]) -> ttk.Treeview:
+        ttk.Label(body, text=f"{len(hits)} similar candidates found — select one to inspect:", style="H3.TLabel").pack(anchor="w", pady=(6, 2))
+        cand_tree = ttk.Treeview(body, columns=("pct", "name", "source", "row", "by"), show="headings",
+                                 height=min(6, len(hits)), selectmode="browse")
+        for col, label, w in (("pct", "Match %", 65), ("name", "Candidate", 200), ("source", "Sheet / Tab", 140), ("row", "Row", 48), ("by", "Matched By", 90)):
+            cand_tree.heading(col, text=label)
+            cand_tree.column(col, width=w, stretch=(col == "name"))
+        for i, h in enumerate(hits):
+            src_name = Path(h.source_path).name if h.source_path else Path(sources[0].path).name
+            src_tab = f"{src_name} ({h.sheet})" if h.sheet else src_name
+            cand_tree.insert("", "end", iid=str(i), values=(f"{h.percent}%", h.name_value or h.matched_value, src_tab, h.row, h.matched_by))
+        cand_tree.pack(fill="x", pady=(0, 6))
+        return cand_tree
+
+    def _ensure_cv_folder(self) -> str:
+        cv_dir, _ = self._effective_cv_folder()
+        if cv_dir and Path(cv_dir).is_dir():
+            return cv_dir
+        init_dir = cv_dir if (cv_dir and Path(cv_dir).is_dir()) else self.input_dir()
+        chosen = filedialog.askdirectory(title="Choose CVs folder", initialdir=init_dir)
+        if not chosen:
+            return ""
+        self.put("cv_folder", chosen)
+        if self.built:
+            self.cv_var.set(chosen)
+        return chosen
+
     def open_candidate_cv(self, match: B.CandidateMatch | None = None) -> None:
         """Find and open the matching CV file from the configured CVs folder."""
-        cv_dir, _ = self._effective_cv_folder()
-        if not cv_dir or not Path(cv_dir).is_dir():
-            init_dir = cv_dir if (cv_dir and Path(cv_dir).is_dir()) else self.input_dir()
-            chosen = filedialog.askdirectory(title="Choose CVs folder", initialdir=init_dir)
-            if not chosen:
-                return
-            cv_dir = chosen
-            self.put("cv_folder", cv_dir)
-            if self.built:
-                self.cv_var.set(cv_dir)
-
-        it = self._current()
+        cv_dir = self._ensure_cv_folder()
+        if not cv_dir:
+            return
         m = match or self._selected_inline_match()
         matched_name = (m.name_value or m.matched_value).strip() if m else ""
-        en = self.en_var.get().strip() if self.built else (it.en_name if it else "")
-        ar = self.ar_var.get().strip() if self.built else (it.ar_name if it else "")
-        bn = self.badge_var.get().strip() if self.built else (it.badge_no if it else "")
+        en, ar, bn = self._current_query_fields()
         query_lbl = matched_name or en or ar or bn
         if not query_lbl:
             if self.built:
                 info(self.frame, "Extract or type a name or badge number first.")
             return
-
         hits = B.find_candidate_cvs(cv_dir, matched_name=matched_name, en_name=en, ar_name=ar, badge_no=bn)
         if not hits:
             if self.built and confirm(
@@ -1368,13 +1360,14 @@ class BadgeExtractor(Tool):
             ):
                 open_path(cv_dir)
             return
-
         if len(hits) == 1 or (hits[0][0] >= 0.90 and hits[0][0] - hits[1][0] >= 0.15):
             cv_path = hits[0][1]
             open_path(cv_path)
             self.app.notify(f"Opened CV: {cv_path.name} ({int(round(hits[0][0] * 100))}%)", "ok")
             return
+        self._show_cv_chooser_modal(cv_dir, query_lbl, hits)
 
+    def _show_cv_chooser_modal(self, cv_dir: str, query_lbl: str, hits: list[tuple[float, Path]]) -> None:
         top, body = modal(self.frame, f"Open Candidate CV — {query_lbl}", 540, 0)
         top.transient(self.frame.winfo_toplevel())
         top.bind("<Escape>", lambda _e: top.destroy())
@@ -1420,6 +1413,26 @@ class BadgeExtractor(Tool):
         ttk.Button(bbar, text="Close", command=top.destroy).pack(side="right")
 
     # ------------------------------------------------------------------ saving, undo, queue management
+    def _ensure_output_dir(self) -> Path | None:
+        out_str = str(self.get("output_folder") or "").strip()
+        if not out_str:
+            out_str = filedialog.askdirectory(title="Choose output folder for renamed badges", initialdir=self.input_dir())
+            if not out_str:
+                return None
+            self.put("output_folder", out_str)
+            if self.built:
+                self.out_var.set(out_str)
+        return Path(out_str)
+
+    def _sync_item_from_form(self, it: BadgeItem) -> str:
+        if not self.built:
+            return str(self.get("filename_template") or B.DEFAULT_FILENAME_TEMPLATE)
+        it.ar_name = self.ar_var.get().strip()
+        it.en_name = self.en_var.get().strip()
+        it.job_title = self.job_var.get().strip()
+        it.badge_no = self.badge_var.get().strip()
+        return self.tpl_var.get().strip()
+
     def save_current(self) -> None:
         it = self._current()
         if it is None:
@@ -1430,39 +1443,19 @@ class BadgeExtractor(Tool):
             if self.built:
                 info(self.frame, "Wait a moment — OCR is still reading this badge.")
             return
-        out_str = str(self.get("output_folder") or "").strip()
-        if not out_str:
-            out_str = filedialog.askdirectory(title="Choose output folder for renamed badges", initialdir=self.input_dir())
-            if not out_str:
-                return
-            self.put("output_folder", out_str)
-            if self.built:
-                self.out_var.set(out_str)
-
-        out_dir = Path(out_str)
+        out_dir = self._ensure_output_dir()
+        if out_dir is None:
+            return
         if not it.path.is_file():
             if self.built:
                 error(self.frame, f"Source file no longer exists: {it.path}")
             return
 
-        if self.built:
-            it.ar_name = self.ar_var.get().strip()
-            it.en_name = self.en_var.get().strip()
-            it.job_title = self.job_var.get().strip()
-            it.badge_no = self.badge_var.get().strip()
-            tpl = self.tpl_var.get().strip()
-        else:
-            tpl = str(self.get("filename_template") or B.DEFAULT_FILENAME_TEMPLATE)
-
+        tpl = self._sync_item_from_form(it)
         matched_name = it.selected_match.name_value if it.selected_match else ""
         stem = B.render_badge_stem(
-            tpl,
-            ar_name=it.ar_name,
-            en_name=it.en_name,
-            job_title=it.job_title,
-            badge_no=it.badge_no,
-            matched_name=matched_name,
-            original=it.path,
+            tpl, ar_name=it.ar_name, en_name=it.en_name, job_title=it.job_title,
+            badge_no=it.badge_no, matched_name=matched_name, original=it.path,
         )
         action = str(self.get("action") or "move")
         policy = str(self.get("duplicate_policy") or "number")
@@ -1512,12 +1505,15 @@ class BadgeExtractor(Tool):
         if not self.built:
             return
         sel = list(self.table.selection())
-        for iid in sel:
+
+        def _drop(iid: str) -> None:
             it = self.items.pop(iid, None)
             if it is not None:
                 self._seen_paths.discard(str(it.path.resolve()))
             if self.current_id == iid:
                 self.current_id = None
+
+        self.each_selected(self.table, _drop)
         self.table.remove(sel)
         self._refresh_status()
         self._select_next_pending()

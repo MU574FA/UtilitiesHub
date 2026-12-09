@@ -6,7 +6,7 @@ import re
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from ..core.system import open_path
 
@@ -17,6 +17,45 @@ def _dir_base(raw: str) -> str:
     if "{" in base:
         base = re.sub(r"\{[^}]*\}.*$", "", base).strip()
     return base
+
+
+def safe_after_cancel(widget: tk.Misc, job_id: Any) -> None:
+    """Cancel a scheduled `after()` callback on `widget`, ignoring TclError if already fired/destroyed."""
+    if job_id is None:
+        return
+    try:
+        widget.after_cancel(job_id)
+    except tk.TclError:
+        pass
+
+
+def init_sashes(
+    paned: ttk.PanedWindow,
+    positions: int | Sequence[int] | Callable[[ttk.PanedWindow], int | Sequence[int]],
+    delay_ms: int = 50,
+) -> None:
+    """Schedule initial PanedWindow sash positioning after layout settles."""
+
+    def _apply() -> None:
+        try:
+            if not paned.winfo_exists():
+                return
+            resolved = positions(paned) if callable(positions) else positions
+            seq = (resolved,) if isinstance(resolved, int) else resolved
+            for idx, pos in enumerate(seq):
+                paned.sashpos(idx, int(pos))
+        except (tk.TclError, ValueError):
+            pass
+
+    paned.after(delay_ms, _apply)
+
+
+def set_tab_label(notebook: ttk.Notebook, tab_widget: tk.Misc, text: str) -> None:
+    """Safely update a ttk.Notebook tab label (tolerant of headless faketk.Notebook)."""
+    try:
+        notebook.tab(tab_widget, text=text)
+    except (tk.TclError, TypeError):
+        pass
 
 
 def app_of(widget: tk.Misc):
@@ -71,7 +110,7 @@ class Tooltip:
 
     def _cancel(self) -> None:
         if self._job:
-            self.widget.after_cancel(self._job)
+            safe_after_cancel(self.widget, self._job)
             self._job = None
 
     def _show(self) -> None:
@@ -524,7 +563,7 @@ def attach_window_controls(top: tk.Toplevel, bar: tk.Misc | None = None, title: 
         try:
             # If transient, tkinter/wm iconify will fail unless untransiented first
             top.transient("")
-        except Exception:
+        except tk.TclError:
             pass
         top.iconify()
 
@@ -532,7 +571,7 @@ def attach_window_controls(top: tk.Toplevel, bar: tk.Misc | None = None, title: 
     try:
         res = top.resizable()
         is_resizable = bool(any(res)) if isinstance(res, (tuple, list)) else bool(res)
-    except Exception:
+    except tk.TclError:
         is_resizable = True
 
     max_btn: ttk.Button | None = None
@@ -550,7 +589,7 @@ def attach_window_controls(top: tk.Toplevel, bar: tk.Misc | None = None, title: 
                 if max_btn:
                     max_btn.configure(text="🗗")
                     Tooltip(max_btn, "Restore")
-        except Exception:
+        except tk.TclError:
             pass
 
     def _close():
@@ -658,7 +697,7 @@ class Toast:
         if self._win is not None:
             self._win.destroy()
         if self._job:
-            self.root.after_cancel(self._job)
+            safe_after_cancel(self.root, self._job)
         p = self.theme.p
         color = {"ok": p["ok"], "warn": p["warn"], "error": p["err"]}.get(level, p["accent"])
         win = tk.Toplevel(self.root)

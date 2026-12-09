@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import logging
 import logging.handlers
+import time
 import tkinter as tk
 from collections import deque
 from datetime import datetime
@@ -26,7 +27,7 @@ from .ui.settings_ui import SettingsWindow
 from .ui.theme import ThemeManager
 from .ui.widgets import Toast, confirm, info, tip
 
-_log = __import__("logging").getLogger(__name__)
+_log = logging.getLogger(__name__)
 
 # Hubs (cleanup, extract, match, automation) hold the smaller tools as tabs; see tools/hub.py.
 TOOL_MODULES = ["home", "visa_tracker", "cv_sorter", "docpacker", "candidate_lookup", "file_picker", "cleanup",
@@ -120,18 +121,17 @@ class App:
             root.addHandler(h)
             root.setLevel(logging.INFO)
         except OSError:
-            pass
+            _log.debug("Failed to initialize file logging", exc_info=True)
 
     def _prune_logs(self) -> None:
         """Delete rotated log files older than `app.keep_log_days` (the live log is bounded by the rotating handler)."""
-        import time
         limit = time.time() - max(1, self.settings.get_int("app.keep_log_days", 30)) * 86400
         for f in data_dir().glob("utilshub.log.*"):
             try:
                 if f.stat().st_mtime < limit:
                     f.unlink()
             except OSError:
-                pass
+                _log.debug("Failed to prune old log %s", f, exc_info=True)
 
     def log(self, message: str, level: str = "info", tool: str = "") -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -189,19 +189,11 @@ class App:
 
     def _migrate_tool_ids(self) -> None:
         """Settings written before the hubs name single tools ('passport', 'duplicates' ...): map them to their hub."""
-        def mapped(ids):
-            out: list[str] = []
-            for i in ids or []:
-                i = self.aliases.get(i, i)
-                if i not in out:
-                    out.append(i)
-            return out
         s = self.settings
-        for key in ("window.tool_order",):
-            old = s.get(key) or []
-            new = mapped(old)
-            if new != list(old):
-                s.set(key, new)
+        old_order = s.get("window.tool_order") or []
+        new_order = _map_aliased_ids(old_order, self.aliases)
+        if new_order != list(old_order):
+            s.set("window.tool_order", new_order)
         old_hidden = list(s.get("window.hidden_tools") or [])
         if any(i in self.aliases for i in old_hidden):
             hidden = [i for i in old_hidden if i not in self.aliases]
@@ -342,7 +334,7 @@ class App:
                 if tool is not None and button.winfo_exists():
                     button.configure(text=self._nav_text(tool, compact))
             except tk.TclError:
-                pass
+                _log.debug("Ignoring TclError refreshing badge for %s", tool_id, exc_info=True)
 
     def _nav_menu(self, event, tool_id: str) -> None:
         """Right-click a sidebar button: move it or hide it."""
@@ -397,13 +389,21 @@ class App:
     def _build_menus(self) -> None:
         m = self.menubar
         m.delete(0, "end")
-        f = tk.Menu(m, tearoff=False)
+        self._build_file_menu(m)
+        self._build_view_menu(m)
+        self._build_tools_menu(m)
+        self._build_help_menu(m)
+
+    def _build_file_menu(self, menubar: tk.Menu) -> None:
+        f = tk.Menu(menubar, tearoff=False)
         f.add_command(label="Settings…", accelerator="Ctrl+,", command=self.open_settings)
         f.add_command(label="Open data folder", command=lambda: open_path(data_dir()))
         f.add_separator()
         f.add_command(label="Quit", accelerator="Ctrl+Q", command=self.quit)
-        m.add_cascade(label="File", menu=f)
-        v = tk.Menu(m, tearoff=False)
+        menubar.add_cascade(label="File", menu=f)
+
+    def _build_view_menu(self, menubar: tk.Menu) -> None:
+        v = tk.Menu(menubar, tearoff=False)
         for label, key, val in (("Light theme", "ui.theme", "light"), ("Dark theme", "ui.theme", "dark"), ("System theme", "ui.theme", "system")):
             v.add_command(label=label, command=lambda k=key, x=val: self.settings.set(k, x))
         v.add_separator()
@@ -411,8 +411,10 @@ class App:
         v.add_command(label="Toggle status bar", command=lambda: self.settings.set("window.show_statusbar", not self.settings.get_bool("window.show_statusbar", True)))
         v.add_command(label="Toggle sidebar / tabs", command=lambda: self.settings.set("window.nav_style", "tabs" if self.settings.get("window.nav_style") == "sidebar" else "sidebar"))
         v.add_command(label="Toggle full screen", accelerator="F11", command=self.toggle_fullscreen)
-        m.add_cascade(label="View", menu=v)
-        t = tk.Menu(m, tearoff=False)
+        menubar.add_cascade(label="View", menu=v)
+
+    def _build_tools_menu(self, menubar: tk.Menu) -> None:
+        t = tk.Menu(menubar, tearoff=False)
         for tool in self.visible_tools():
             t.add_command(label=f"{tool.icon}  {tool.title}", command=lambda i=tool.id: self.show_tool(i))
         hidden = self.hidden_tools()
@@ -427,11 +429,13 @@ class App:
         t.add_command(label="Customize tools…", command=lambda: self.open_settings("home"))
         t.add_command(label="Start all watchers", command=self.start_all_auto)
         t.add_command(label="Stop all watchers", command=self.stop_all_auto)
-        m.add_cascade(label="Tools", menu=t)
-        h = tk.Menu(m, tearoff=False)
+        menubar.add_cascade(label="Tools", menu=t)
+
+    def _build_help_menu(self, menubar: tk.Menu) -> None:
+        h = tk.Menu(menubar, tearoff=False)
         h.add_command(label="Command palette", accelerator="Ctrl+K", command=lambda: CommandPalette.show(self))
         h.add_command(label="About", command=lambda: info(self.root, f"{APP_NAME} {__version__}\nData folder: {data_dir()}"))
-        m.add_cascade(label="Help", menu=h)
+        menubar.add_cascade(label="Help", menu=h)
 
     def _bind_keys(self) -> None:
         r = self.root
@@ -458,7 +462,7 @@ class App:
         fn = tool.keys().get(seq) if tool else None
         try:
             focus = self.root.focus_get()
-        except KeyError:
+        except (KeyError, tk.TclError):
             focus = None
         if fn is None or (focus is not None and focus.winfo_toplevel() is not self.root):
             return None                               # dialogs (review window ...) handle their own keys
@@ -504,7 +508,7 @@ class App:
                 try:
                     self.root.attributes("-zoomed", True)
                 except tk.TclError:
-                    pass
+                    _log.debug("Window maximize unsupported on this platform", exc_info=True)
         self._apply_window_flags()
 
     def _apply_window_flags(self) -> None:
@@ -514,7 +518,7 @@ class App:
             try:
                 fn()
             except tk.TclError:
-                pass
+                _log.debug("Window flag unsupported on this platform", exc_info=True)
 
     def _window_changed(self, key: str, value) -> None:
         if key in ("window.always_on_top", "window.opacity"):
@@ -590,6 +594,15 @@ class App:
 
     def run(self) -> None:
         self.root.mainloop()
+
+
+def _map_aliased_ids(ids, aliases: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    for i in ids or []:
+        i = aliases.get(i, i)
+        if i not in out:
+            out.append(i)
+    return out
 
 
 def main() -> None:

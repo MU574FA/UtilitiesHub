@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
 from ..core import ocr
-from ..core.pdfops import COMPRESSION_LEVELS, AssembleOptions, Piece, assemble, make_searchable, split_pdf
+from ..core._pdf_backend import FITZ_LOCK, fitz
+from ..core.pdfops import COMPRESSION_LEVELS, AssembleOptions, PageSpec, Piece, assemble, make_searchable, pieces_from_pages, split_pdf
 from ..core.schema import Opt
 from ..core.settings import temp_dir
 from ..core.system import open_path, reveal
@@ -67,6 +69,9 @@ class PdfDesk(Tool):
         rm_b.pack(side="left")
         Tooltip(rm_b, "Remove all pages belonging to the selected file(s)")
         ttk.Button(bar, text="Clear", command=self.clear).pack(side="left", padx=4)
+        send_b = ttk.Button(bar, text="📦 Send to Doc Packer", command=self.send_to_docpacker)
+        send_b.pack(side="left", padx=(6, 0))
+        Tooltip(send_b, "Send these pages directly to Doc Packer for recognition, checks and packaging")
         self.count = ttk.Label(bar, style="Muted.TLabel")
         self.count.pack(side="right")
 
@@ -159,11 +164,8 @@ class PdfDesk(Tool):
         self.add_paths(paths)
 
     def pick_files(self) -> None:
-        exts = " ".join(f"*{e}" for e in PICK_EXTS)
-        paths = filedialog.askopenfilenames(title="Add files", initialdir=self.input_dir(),
-                                            filetypes=[("PDF, images, Word", exts), ("All", "*.*")])
-        if paths:
-            self.add_paths(list(paths))
+        self.pick_files_into(PICK_EXTS, self.add_paths, title="Add files",
+                             type_label="PDF, images, Word", file_dialog=filedialog)
 
     def pick_folder(self) -> None:
         folder = filedialog.askdirectory(title="Add all files of a folder", initialdir=self.input_dir())
@@ -172,7 +174,6 @@ class PdfDesk(Tool):
 
     @staticmethod
     def _natural(path: str):
-        import re
         return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", Path(path).name)]
 
     def add_paths(self, paths: list[str]) -> None:
@@ -276,26 +277,15 @@ class PdfDesk(Tool):
     # ------------------------------------------------------------------ pieces
     def pieces(self, items: list[ThumbItem] | None = None) -> list[Piece]:
         """Consecutive pages of the same file become one Piece (keeps bookmarks tidy)."""
-        out: list[Piece] = []
-        for it in items if items is not None else self.grid.items:
-            if out and out[-1].path == it.path and out[-1].pages is not None:
-                piece = out[-1]
-            else:
-                piece = Piece(it.path, pages=[], title=Path(it.path).stem)
-                out.append(piece)
-            piece.pages.append(it.page)
-            if it.rotation:
-                piece.page_rotate[it.page] = it.rotation
-        for piece in out:                       # whole untouched file -> let assemble use all pages
-            if piece.pages == list(range(self.sources.get(piece.path, -1))):
-                piece.pages = None
-        return out
+        src = items if items is not None else self.grid.items
+        specs = [PageSpec(it.path, it.page, it.rotation, it.fix, it.label) for it in src]
+        return pieces_from_pages(specs, self.sources)
 
     def _options(self) -> AssembleOptions:
         return AssembleOptions(page_size=self.get("page_size"), bookmarks=self.get("bookmarks"),
                                page_numbers=self.get("page_numbers"), watermark=self.get("watermark"),
                                quality=self.get("image_quality"), libreoffice_cmd=self.settings.get("ocr.libreoffice_cmd"),
-                               metadata={"creator": "Utils Hub"})
+                               metadata={"creator": "Utils Hub"}, dedupe_pieces=False)
 
     def _ask_save(self, initial: str) -> str:
         folder = self.get("output_folder")
@@ -392,13 +382,12 @@ class PdfDesk(Tool):
         stem = sanitize_filename(Path(self.grid.items[0].path).stem)
 
         def work(job):
+            if fitz is None:
+                raise RuntimeError("PyMuPDF is required to split PDFs.")
             tmp = self._temp_assembled(job)
-            try:
-                import pymupdf as fitz
-            except ImportError:
-                import fitz
-            with fitz.open(tmp) as d:
-                total = len(d)
+            with FITZ_LOCK:
+                with fitz.open(tmp) as d:
+                    total = len(d)
             groups = groups_fn(total)
             return split_pdf(tmp, groups, folder, stem), tmp
 
@@ -436,6 +425,16 @@ class PdfDesk(Tool):
             return
         self._split(lambda total: [list(range(i, min(i + n, total))) for i in range(0, total, n)])
 
+    def send_to_docpacker(self) -> None:
+        if not self.grid.items:
+            info_box(self.frame, "Add some files first.")
+            return
+        specs = [PageSpec(it.path, it.page, it.rotation, it.fix, it.label) for it in self.grid.items]
+        self.app.show_tool("docpacker")
+        dp = self.app.tool("docpacker")
+        if dp is not None:
+            dp.receive_from_pdf_desk(specs, dict(self.sources))
+
     # ------------------------------------------------------------------ app integration
     def keys(self) -> dict:
         return {"<Control-o>": self.pick_files, "<Control-s>": self.merge_save}
@@ -443,7 +442,9 @@ class PdfDesk(Tool):
     def commands(self) -> list[Command]:
         return [Command("pdf.add", "PDF Desk: add files", self.pick_files, self.title, "merge combine"),
                 Command("pdf.merge", "PDF Desk: merge & save", self.merge_save, self.title, "combine pdf"),
-                Command("pdf.rotate", "PDF Desk: rotate all pages", lambda: self._rotate_all(90), self.title)]
+                Command("pdf.rotate", "PDF Desk: rotate all pages", lambda: self._rotate_all(90), self.title),
+                Command("pdf.to_docpacker", "PDF Desk: send pages to Doc Packer", self.send_to_docpacker, self.title,
+                        "docpacker crossover package")]
 
     def stats(self) -> dict:
         return {"Pages loaded": len(self.grid.items) if self.built else 0}

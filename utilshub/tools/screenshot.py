@@ -5,8 +5,10 @@ Uses the same FieldSpecs / rule engine as CV Sorter (shared `FieldForm`, fields 
 from __future__ import annotations
 
 import hashlib
+import logging
 import tkinter as tk
 from datetime import datetime
+from pathlib import Path
 from tkinter import filedialog, ttk
 
 from PIL import Image, ImageGrab, ImageOps, ImageTk
@@ -16,10 +18,11 @@ from ..core.fields import ExtractContext, FieldEngine, FieldSpec, default_screen
 from ..core.schema import Opt
 from ..core.sheets import formula_safe, write_csv, write_xlsx
 from ..core.templates import render_clipboard
-from ..ui.widgets import DataTable, Tooltip, confirm, copy_to_clipboard, error, modal, style_text
+from ..ui.widgets import DataTable, Tooltip, confirm, copy_to_clipboard, error, modal, safe_after_cancel, style_text
 from .base import Command, Tool
 from .cv_sorter import FieldForm, assign_menu
 
+_log = logging.getLogger(__name__)
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".gif")
 
 
@@ -48,6 +51,13 @@ class CapturePopup:
         self.ai_note = ttk.Label(left, style="Muted.TLabel", wraplength=300, justify="left")
         self._show_ai_note()
         self.name_ok = ttk.Label(left, style="Muted.TLabel")
+        self._build_preview_notebook(body, cap)
+        self._build_action_bar(body, tool, cap)
+        self._bind_shortcuts()
+        self.win.lift()
+        self.win.focus_force()
+
+    def _build_preview_notebook(self, body: ttk.Frame, cap: Capture) -> None:
         right = ttk.Notebook(body)
         right.grid(row=0, column=1, sticky="nsew")
         self.img_label = ttk.Label(right, anchor="center")
@@ -61,6 +71,8 @@ class CapturePopup:
         style_text(self.win, self.text)
         self.text.insert("1.0", cap.text)
         assign_menu(self.win, self.text, lambda: self.form)
+
+    def _build_action_bar(self, body: ttk.Frame, tool: "Screenshot", cap: Capture) -> None:
         bar = ttk.Frame(body)
         bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         ttk.Button(bar, text="Add to session  (Enter)", style="Accent.TButton", command=self.ok).pack(side="left")
@@ -77,11 +89,11 @@ class CapturePopup:
             m.add_command(label=rec["name"], command=lambda r=rec: self.copy(r))
         mb["menu"] = m
         mb.pack(side="left")
+
+    def _bind_shortcuts(self) -> None:
         self.win.bind("<Return>", lambda e: None if isinstance(e.widget, tk.Text) else (self.ok(), "break")[1])
-        self.win.bind("<Control-Return>", lambda e: self.ok())
-        self.win.bind("<Escape>", lambda e: self.win.destroy())
-        self.win.lift()
-        self.win.focus_force()
+        self.win.bind("<Control-Return>", lambda _e: self.ok())
+        self.win.bind("<Escape>", lambda _e: self.win.destroy())
 
     def _show_image(self) -> None:
         im = self.cap.image.copy()
@@ -215,7 +227,8 @@ class Screenshot(Tool):
     def ingest(self, image: Image.Image, source: str = "clipboard") -> None:
         try:
             image = ImageOps.exif_transpose(image).convert("RGB")
-        except Exception:
+        except (OSError, ValueError, TypeError):
+            _log.debug("exif_transpose fallback for %s", source, exc_info=True)
             image = image.convert("RGB")
         cap = Capture(image, source)
         self._ocr_job(cap, lambda: self._captured(cap))
@@ -306,7 +319,7 @@ class Screenshot(Tool):
             return
         try:
             (write_csv(path, self._matrix()) if path.lower().endswith(".csv") else write_xlsx(path, {"Session": self._matrix()}))
-        except Exception as exc:
+        except OSError as exc:
             error(self.app.root, f"Could not save: {exc}")
             return
         self.app.notify(f"Saved {len(self.rows)} rows")
@@ -317,7 +330,6 @@ class Screenshot(Tool):
 
     # ------------------------------------------------------------------ input
     def accept_files(self, paths: list[str]) -> None:
-        from pathlib import Path
         for p in paths:
             f = Path(p)
             files = [x for x in sorted(f.iterdir()) if x.suffix.lower() in IMAGE_EXTS] if f.is_dir() else [f]
@@ -328,7 +340,7 @@ class Screenshot(Tool):
                     with Image.open(x) as im:
                         im.load()
                         self.ingest(im.copy(), x.name)
-                except Exception as exc:
+                except (OSError, ValueError) as exc:
                     self.log(f"{x.name}: {exc}", "error")
 
     def paste_now(self) -> None:
@@ -340,23 +352,26 @@ class Screenshot(Tool):
         self.ingest(img)
 
     def choose_files(self) -> None:
-        files = filedialog.askopenfilenames(initialdir=self.input_dir(),
-                                            filetypes=[("Images", " ".join("*" + e for e in IMAGE_EXTS))])
-        if files:
-            self.accept_files(list(files))
+        self.pick_files_into(
+            IMAGE_EXTS,
+            self.accept_files,
+            title="Open image files",
+            type_label="Images",
+            file_dialog=filedialog,
+        )
 
     @staticmethod
     def _grab():
         try:
             data = ImageGrab.grabclipboard()
-        except Exception:
+        except (OSError, ValueError, RuntimeError, tk.TclError):
             return None
         if isinstance(data, Image.Image):
             return data
         if isinstance(data, list) and data and str(data[0]).lower().endswith(IMAGE_EXTS):
             try:
                 return Image.open(data[0])
-            except Exception:
+            except (OSError, ValueError):
                 return None
         return None
 
@@ -384,12 +399,8 @@ class Screenshot(Tool):
 
     def stop_auto(self) -> None:
         self._watching = False
-        if self._poll_after:
-            try:
-                self.app.root.after_cancel(self._poll_after)
-            except tk.TclError:
-                pass
-            self._poll_after = None
+        safe_after_cancel(self.app.root, self._poll_after)
+        self._poll_after = None
         self._sync_var()
 
     def _tick(self) -> None:
@@ -436,6 +447,13 @@ class Screenshot(Tool):
 
     # ------------------------------------------------------------------ UI
     def build(self, parent: ttk.Frame) -> None:
+        self._build_toolbar(parent)
+        self.holder = ttk.Frame(parent)
+        self.holder.pack(fill="both", expand=True)
+        self._rebuild_table()
+        self.app.root.bind("<Control-v>", self._ctrl_v, add="+")
+
+    def _build_toolbar(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(0, 4))
         self.watch_var = tk.BooleanVar(value=self._watching)
@@ -457,10 +475,6 @@ class Screenshot(Tool):
         Tooltip(gear_b, "Screenshot Extractor settings")
         self.count_lbl = ttk.Label(bar, style="Muted.TLabel")
         self.count_lbl.pack(side="right", padx=6)
-        self.holder = ttk.Frame(parent)
-        self.holder.pack(fill="both", expand=True)
-        self._rebuild_table()
-        self.app.root.bind("<Control-v>", self._ctrl_v, add="+")
 
     def _ctrl_v(self, e) -> None:
         if self.is_current() and not isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):

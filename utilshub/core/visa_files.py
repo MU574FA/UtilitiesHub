@@ -10,11 +10,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._pdf_backend import fitz
 from .dates import find_dates
+
+_log = logging.getLogger(__name__)
 
 # (keyword, points).  Latin words must match as whole words; Arabic ones anywhere.
 KEYWORDS: dict[str, list[tuple[str, int]]] = {
@@ -403,18 +407,12 @@ def _pymupdf_row_grouped_texts(path: Path) -> list[str] | None:
     """Read PDF pages using PyMuPDF grouping words by Y-coordinate so 2-column RTL forms stay on one line per row."""
     if path.suffix.lower() != ".pdf":
         return None
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        try:
-            import fitz  # type: ignore
-        except ImportError:
-            return None
-    if not hasattr(fitz, "open"):
+    if fitz is None or not hasattr(fitz, "open"):
         return None
     try:
         doc = fitz.open(str(path))
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
+        _log.debug("Could not open PDF %s for row grouping", path, exc_info=True)
         return None
     texts: list[str] = []
     try:
@@ -470,6 +468,7 @@ def extract_pages(src: str | Path, pages: list[int], dest: str | Path, rotations
                   libreoffice_cmd: str = "") -> str:
     """Write the chosen pages (0-based) of `src` as a new PDF.  `rotations`: extra clockwise degrees per page."""
     from . import pdfops
+    from .office import OfficeError
     src = Path(src)
     if not src.exists():
         raise VisaFileError(f"{src.name} was not found.")
@@ -479,7 +478,7 @@ def extract_pages(src: str | Path, pages: list[int], dest: str | Path, rotations
     opts = pdfops.AssembleOptions(page_size="a4", bookmarks=False, libreoffice_cmd=libreoffice_cmd)
     try:
         res = pdfops.assemble([piece], dest, opts)
-    except Exception as exc:                                   # PdfError, OSError, OfficeError ...
+    except (pdfops.PdfError, OfficeError, OSError, ValueError, RuntimeError) as exc:
         raise VisaFileError(f"Could not cut the page out of {src.name}: {exc}") from exc
     if res.skipped or res.pages < 1:
         raise VisaFileError(f"Could not cut the page out of {src.name}: " + ("; ".join(res.skipped) or "no pages"))

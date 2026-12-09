@@ -8,14 +8,13 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 
 from ..core import candidate_profile as CP
-from ..core.candidate_lookup import resolve_tool_sheet_sources
 from ..core.settings import data_dir
 from ..core.schema import Opt
 from ..core.system import open_path, reveal
 from ..core.textutil import human_size
 from ..ui.autocomplete import attach as autocomplete
 from ..ui.viewer import PageViewer
-from ..ui.widgets import Tooltip, copy_to_clipboard, error, info
+from ..ui.widgets import FolderEntry, Tooltip, copy_to_clipboard, error, info, init_sashes, set_tab_label
 from .base import Command, Tool
 from .cv_sorter import whatsapp_search_url
 
@@ -29,6 +28,15 @@ class CandidateLookup(Tool):
     order = 25
     input_path_key = "cv_folder"
     output_path_key = "output_folder"
+    sheet_prefix = "candidate_lookup"
+    sheet_col_key = "info_name_column"
+    sheet_label = "Custom"
+    sheet_fallbacks = (
+        ("docpacker", "info_name_column", "Doc Packer sheet"),
+        ("badge_extractor", "info_search_column", "Badge Extractor sheet"),
+        ("cv_sorter", "info_name_column", "CV Sorter sheet"),
+        ("visa", "info_name_column", "Visa Tracker sheet"),
+    )
     description = (
         "Look up any candidate's sheet info, CV, document package, and ID badge in one place "
         "using automatic paths from each tool."
@@ -86,7 +94,7 @@ class CandidateLookup(Tool):
         for unsub in list(self._unsubs):
             try:
                 unsub()
-            except Exception:
+            except (tk.TclError, ValueError):
                 pass
         self._unsubs.clear()
 
@@ -97,7 +105,34 @@ class CandidateLookup(Tool):
         self.sync_var("search_all_tabs", self.all_tabs_var)
         self.all_tabs_var.trace_add("write", lambda *_: self.put("search_all_tabs", bool(self.all_tabs_var.get())))
 
-        # 1. Search bar
+        self._build_search_bar(parent)
+        self._build_paths_drawer(parent)
+        self._build_summary_bar(parent)
+
+        self._h_panes = ttk.PanedWindow(parent, orient="horizontal")
+        self._h_panes.pack(fill="both", expand=True)
+        left = ttk.Frame(self._h_panes, padding=(0, 0, 6, 0))
+        right = ttk.Frame(self._h_panes)
+        self._h_panes.add(left, weight=5)
+        self._h_panes.add(right, weight=5)
+
+        self._build_matches_pane(left)
+        self._build_detail_notebook(left)
+        self._build_preview_pane(right)
+
+        # Subscribe to all relevant tool path settings so resolved defaults stay live
+        for prefix in ("candidate_lookup.", "cv_sorter.", "docpacker.", "badge_extractor.", "visa.", "file_picker."):
+            self._unsubs.append(self.settings.subscribe(prefix, lambda _k, _v: self._refresh_source_labels()))
+        parent.bind("<Destroy>", lambda e: e.widget is parent and self.on_close())
+
+        self._refresh_source_labels()
+        init_sashes(
+            self._h_panes,
+            lambda p: (int(p.winfo_width() * 0.52),) if p.winfo_width() > 300 else (),
+            delay_ms=120,
+        )
+
+    def _build_search_bar(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(0, 4))
         ttk.Label(bar, text="Candidate:").pack(side="left", padx=(0, 6))
@@ -108,8 +143,7 @@ class CandidateLookup(Tool):
         autocomplete(self.query_box, "candidate_lookup.query")
         Tooltip(self.query_box, "Search by name (English or Arabic), phone, email, passport no., or badge no.")
 
-        search_btn = ttk.Button(bar, text="🔍 Search", style="Accent.TButton", command=self.search)
-        search_btn.pack(side="left")
+        ttk.Button(bar, text="🔍 Search", style="Accent.TButton", command=self.search).pack(side="left")
 
         all_chk = ttk.Checkbutton(bar, text="All tabs", variable=self.all_tabs_var)
         all_chk.pack(side="left", padx=(8, 0))
@@ -144,7 +178,7 @@ class CandidateLookup(Tool):
         self.export_btn.configure(state="disabled")
         Tooltip(self.export_btn, "Copy matched CV, Package, Badge, and candidate_info.txt into one folder")
 
-        # 2. Collapsible Paths & Sources drawer
+    def _build_paths_drawer(self, parent: ttk.Frame) -> None:
         self._paths_frame = ttk.LabelFrame(parent, text="Sources & Paths (auto-detected from tool outputs)", padding=(8, 4))
         self._paths_frame.columnconfigure(1, weight=1)
         self._paths_frame.columnconfigure(2, weight=1)
@@ -156,7 +190,6 @@ class CandidateLookup(Tool):
             ("badge_folder", "Badges:", "dir", None, "ID Badges folder"),
             ("output_folder", "Export:", "dir", None, "Default bundle export folder"),
         )
-        from ..ui.widgets import FolderEntry
         for row_idx, (key, lbl, kind, ftypes, dlg_title) in enumerate(path_rows):
             ttk.Label(self._paths_frame, text=lbl).grid(row=row_idx, column=0, sticky="w", padx=(0, 6), pady=2)
             var = tk.StringVar(value=str(self.get(key) or ""))
@@ -168,18 +201,14 @@ class CandidateLookup(Tool):
             src_lbl = ttk.Label(self._paths_frame, text="", style="Muted.TLabel")
             src_lbl.grid(row=row_idx, column=2, sticky="w", padx=(0, 6), pady=2)
             self._source_labels[key] = src_lbl
+
             def _clear_override(k: str = key) -> None:
                 self.put(k, "")
                 if k == "info_sheet":
                     self.put("info_sources", [])
                 self._refresh_source_labels()
 
-            auto_btn = ttk.Button(
-                self._paths_frame,
-                text="↺ Auto",
-                style="Tiny.TButton",
-                command=_clear_override,
-            )
+            auto_btn = ttk.Button(self._paths_frame, text="↺ Auto", style="Tiny.TButton", command=_clear_override)
             auto_btn.grid(row=row_idx, column=3, sticky="e", pady=2)
             Tooltip(auto_btn, "Clear override and use automatic path from the corresponding tool")
             if key == "info_sheet":
@@ -195,10 +224,14 @@ class CandidateLookup(Tool):
         if self._paths_open:
             self._paths_frame.pack(fill="x", pady=(0, 4))
 
-        # 3. Summary & quick-open strip
+    def _build_summary_bar(self, parent: ttk.Frame) -> None:
         self._summary_bar = ttk.Frame(parent)
         self._summary_bar.pack(fill="x", pady=(0, 6))
-        self.summary_lbl = ttk.Label(self._summary_bar, text="Enter a candidate name, phone, passport, or badge number.", style="Muted.TLabel")
+        self.summary_lbl = ttk.Label(
+            self._summary_bar,
+            text="Enter a candidate name, phone, passport, or badge number.",
+            style="Muted.TLabel",
+        )
         self.summary_lbl.pack(side="left", fill="x", expand=True)
 
         self.quick_badge_btn = ttk.Button(self._summary_bar, text="🪪 Open Badge", style="Tiny.TButton",
@@ -213,15 +246,7 @@ class CandidateLookup(Tool):
         for b in (self.quick_cv_btn, self.quick_pkg_btn, self.quick_badge_btn):
             b.configure(state="disabled")
 
-        # 4. Main horizontal split: Left (Matches + Detail tabs) | Right (PageViewer preview)
-        self._h_panes = ttk.PanedWindow(parent, orient="horizontal")
-        self._h_panes.pack(fill="both", expand=True)
-        left = ttk.Frame(self._h_panes, padding=(0, 0, 6, 0))
-        right = ttk.Frame(self._h_panes)
-        self._h_panes.add(left, weight=5)
-        self._h_panes.add(right, weight=5)
-
-        # Left top: Matching candidates
+    def _build_matches_pane(self, left: ttk.Frame) -> None:
         cand_frame = ttk.LabelFrame(left, text="Matching Candidates", padding=(6, 4))
         cand_frame.pack(fill="x", pady=(0, 6))
         self.cand_tree = ttk.Treeview(
@@ -246,7 +271,7 @@ class CandidateLookup(Tool):
         cand_ys.pack(side="right", fill="y")
         self.cand_tree.bind("<<TreeviewSelect>>", self._on_candidate_selected)
 
-        # Left bottom: Detail Notebook
+    def _build_detail_notebook(self, left: ttk.Frame) -> None:
         self.nb = ttk.Notebook(left)
         self.nb.pack(fill="both", expand=True)
 
@@ -266,7 +291,7 @@ class CandidateLookup(Tool):
         self.file_trees["package"] = self._build_file_tab(self.pkg_tab, "package")
         self.file_trees["badge"] = self._build_file_tab(self.badge_tab, "badge")
 
-        # Right: Live preview
+    def _build_preview_pane(self, right: ttk.Frame) -> None:
         prev_bar = ttk.Frame(right)
         prev_bar.pack(fill="x", pady=(0, 4))
         self.preview_lbl = ttk.Label(prev_bar, text="Preview: select a CV, package, or badge", style="Muted.TLabel")
@@ -283,14 +308,6 @@ class CandidateLookup(Tool):
         self.viewer = PageViewer(right, self.app)
         self.viewer.pack(fill="both", expand=True)
         self.viewer.clear("Search for a candidate to inspect their sheet info, CV, package, and badge.")
-
-        # Subscribe to all relevant tool path settings so resolved defaults stay live
-        for prefix in ("candidate_lookup.", "cv_sorter.", "docpacker.", "badge_extractor.", "visa.", "file_picker."):
-            self._unsubs.append(self.settings.subscribe(prefix, lambda _k, _v: self._refresh_source_labels()))
-        parent.bind("<Destroy>", lambda e: e.widget is parent and self.on_close())
-
-        self._refresh_source_labels()
-        self.app.root.after(120, self._set_initial_sashes)
 
     def _build_info_tab(self, parent: ttk.Frame) -> None:
         hdr = ttk.Frame(parent)
@@ -387,15 +404,6 @@ class CandidateLookup(Tool):
         return tree
 
     # ------------------------------------------------------------------ helpers & path sync
-    def _set_initial_sashes(self) -> None:
-        try:
-            if self._h_panes.winfo_exists():
-                w = self._h_panes.winfo_width()
-                if w > 300:
-                    self._h_panes.sashpos(0, int(w * 0.52))
-        except Exception:
-            pass
-
     def _toggle_paths(self) -> None:
         self._paths_open = not self._paths_open
         if self._paths_open:
@@ -424,24 +432,12 @@ class CandidateLookup(Tool):
         """Open the dynamic multi-file / multi-sheet / multi-column sheet manager."""
         from ..ui.candidate_sheets_ui import open_candidate_sheets_dialog
 
-        fallback = resolve_tool_sheet_sources(
-            self.settings,
-            "candidate_lookup",
-            col_key="info_name_column",
-            own_label="Custom",
-            fallback_chain=(
-                ("docpacker", "info_name_column", "Doc Packer sheet"),
-                ("badge_extractor", "info_search_column", "Badge Extractor sheet"),
-                ("cv_sorter", "info_name_column", "CV Sorter sheet"),
-                ("visa", "info_name_column", "Visa Tracker sheet"),
-            ),
-        )
         open_candidate_sheets_dialog(
             self.frame,
             self.app,
             "candidate_lookup.info_sources",
             title="Candidate Lookup — Excel / CSV Sources",
-            fallback_sources=fallback,
+            fallback_sources=self.candidate_sheet_sources(),
             on_saved=self.refresh_search,
         )
 
@@ -477,12 +473,6 @@ class CandidateLookup(Tool):
         if exp_lbl is not None and exp_lbl.winfo_exists():
             exp_path = str(self.get("output_folder") or "").strip()
             exp_lbl.configure(text=(f"Folder: {Path(exp_path).name}" if exp_path else "Ask on export"))
-
-    def _set_tab_label(self, tab: ttk.Frame, text: str) -> None:
-        try:
-            self.nb.tab(tab, text=text)
-        except (tk.TclError, TypeError):
-            pass
 
     # ------------------------------------------------------------------ searching
     def lookup(self, query: str) -> None:
@@ -692,9 +682,9 @@ class CandidateLookup(Tool):
                     human_size(m.size),
                 ))
 
-        self._set_tab_label(self.cv_tab, f"📄 CV ({len(cvs)})")
-        self._set_tab_label(self.pkg_tab, f"📦 Package ({len(packages)})")
-        self._set_tab_label(self.badge_tab, f"🪪 Badge ({len(badges)})")
+        set_tab_label(self.nb, self.cv_tab, f"📄 CV ({len(cvs)})")
+        set_tab_label(self.nb, self.pkg_tab, f"📦 Package ({len(packages)})")
+        set_tab_label(self.nb, self.badge_tab, f"🪪 Badge ({len(badges)})")
 
         self.quick_cv_btn.configure(state="normal" if cvs else "disabled")
         self.quick_pkg_btn.configure(state="normal" if packages else "disabled")

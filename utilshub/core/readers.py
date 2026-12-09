@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,20 +21,13 @@ from typing import Callable
 from PIL import Image, ImageSequence
 
 from . import ocr
+from ._pdf_backend import fitz
 from .imaging import apply_fix, has_camera_exif, open_rgb, rotate_cw
 from .mrz import looks_like_passport
 from .office import OfficeError, convert
 from .settings import temp_dir
 
-_log = __import__("logging").getLogger(__name__)
-
-try:
-    import pymupdf as fitz
-except ImportError:                                  # older PyMuPDF
-    try:
-        import fitz  # type: ignore
-    except ImportError:
-        fitz = None
+_log = logging.getLogger(__name__)
 
 PDF_EXTS = {".pdf"}
 SCAN_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif"}
@@ -203,7 +197,7 @@ def _page_image_meta(doc, page, text: str) -> dict:
             best = max(imgs, key=lambda x: x[2] * x[3])
             ex = doc.extract_image(best[0])
             meta.update(w=ex["width"], h=ex["height"], data=ex["image"])
-    except Exception:
+    except (OSError, RuntimeError, ValueError, KeyError, IndexError):
         _log.debug("ignored error", exc_info=True)
     return meta
 

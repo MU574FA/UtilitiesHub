@@ -138,6 +138,8 @@ class PageViewer(ttk.Frame):
         threading.Thread(target=work, daemon=True).start()
 
     def _failed(self, token: int, message: str) -> None:
+        if not self.winfo_exists():
+            return
         if token == self._token:
             self.clear(message)
             self._error = message
@@ -145,7 +147,7 @@ class PageViewer(ttk.Frame):
                 self.on_message(message)
 
     def _loaded(self, token: int, total: int, sizes: list) -> None:
-        if token != self._token:
+        if not self.winfo_exists() or token != self._token:
             return
         self.canvas.delete("msg")
         self.total_pages, self.pages, self._sizes = total, len(sizes), sizes
@@ -187,7 +189,7 @@ class PageViewer(ttk.Frame):
 
     def _relayout(self) -> None:
         self._after = None
-        if not self.pages:
+        if not self.winfo_exists() or not self.pages:
             return
         width = self._target_width()
         cw = max(self.canvas.winfo_width(), width + 24)
@@ -336,12 +338,16 @@ class PageViewer(ttk.Frame):
             self.app.bridge.call(self._failed_page, token, i, str(exc))
 
     def _failed_page(self, token: int, i: int, msg: str) -> None:
+        if not self.winfo_exists():
+            return
         if token == self._token and i < len(self._layout):
             y, h, w, x = self._layout[i]
             self.canvas.create_text(x + 10, y + 10, anchor="nw", text=msg[:120], tags="page", width=w - 20)
 
     def _rendered(self, token: int, i: int, key: tuple, img) -> None:
         self._pending.discard(key)
+        if not self.winfo_exists():
+            return
         if token != self._token or not self._layout or i >= len(self._layout) or self._layout[0][2] != key[1]:
             return
         photo = ImageTk.PhotoImage(img)

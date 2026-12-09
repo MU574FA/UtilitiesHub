@@ -823,6 +823,84 @@ class Store:
         return True                                    # the file itself stays in the person's folder
 
 
+def _detect_nat_from_docs(person: Person, store: Store, ocr_cfg: Any, record) -> bool:
+    from . import visa_files
+    from .mrz import passport_summary
+    from .nationality import detect_nationality_detailed
+    from .ocr import OcrConfig
+    from .readers import ReadOptions, read_document
+
+    cfg = ocr_cfg or OcrConfig()
+    kind_rank = {"passport": 0, "visa": 1, "ticket": 2, "other": 3}
+    ordered_docs = sorted(person.docs, key=lambda d: kind_rank.get(str(d.get("kind", "")), 9))
+    found = False
+    for doc_rec in ordered_docs:
+        path = store.doc_path(doc_rec)
+        if not path.is_file():
+            continue
+        kind = str(doc_rec.get("kind") or "other")
+        try:
+            if kind == "passport":
+                info = read_document(path, cfg, ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=True, deskew=cfg.deskew))
+                if info.text.strip():
+                    ps = passport_summary(info.text)
+                    det = detect_nationality_detailed(info.text, include_weak=True)
+                    nat = ps.get("nationality") or det["nationality"]
+                    if nat:
+                        src_tag = det["source"] or ("mrz" if ps.get("mrz") not in ("not found", "") else "text")
+                        record(nat, f"{kind} document ({src_tag})", det["confidence"] or "high", det["candidates"])
+                        found = True
+            else:
+                texts, _err = visa_files.read_page_texts(path, cfg, ocr_pages=10)
+                joined = "\n".join(t for t in texts if t and t.strip())
+                if not joined.strip():
+                    info = read_document(path, cfg, ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=True, deskew=cfg.deskew))
+                    joined = info.text
+                if joined.strip():
+                    ex = visa_files.extract_visa_page_info(joined) if kind == "visa" else None
+                    det = detect_nationality_detailed(joined, include_weak=True)
+                    nat = (ex.nationality if ex else "") or det["nationality"]
+                    if nat:
+                        src_tag = det["source"] or "label"
+                        record(nat, f"{kind} document ({src_tag})", det["confidence"] or "high", det["candidates"])
+                        found = True
+        except (OSError, ValueError, RuntimeError) as exc:
+            log.debug("Nationality scan skipped %s: %s", path, exc)
+        if found:
+            break
+    return found
+
+
+def _detect_nat_from_sheets(person: Person, sheet_sources: list, record) -> None:
+    try:
+        from .candidate_lookup import match_candidate_in_sources
+        hits, _errs = match_candidate_in_sources(
+            sheet_sources,
+            name=person.name,
+            passport_no=person.passport_no,
+            threshold=0.55,
+            limit=5,
+        )
+        for h in hits:
+            raw_nat = h.field_map().get("nationality", "")
+            if raw_nat:
+                record(raw_nat, "candidate sheet", "medium")
+                break
+    except (OSError, ValueError, RuntimeError) as exc:
+        log.debug("Candidate sheet nationality lookup failed: %s", exc)
+
+
+def _detect_nat_from_notes(person: Person, record) -> None:
+    from .nationality import detect_nationality_detailed
+
+    blob_parts = [person.notes or "", *(str(v) for v in (person.extra or {}).values() if v)]
+    blob = "\n".join(p for p in blob_parts if p.strip())
+    if blob.strip():
+        det = detect_nationality_detailed(blob, include_weak=False)
+        if det["nationality"]:
+            record(det["nationality"], "notes", det["confidence"] or "medium", det["candidates"])
+
+
 def detect_person_nationality(
     person: Person,
     store: Store | None = None,
@@ -834,11 +912,7 @@ def detect_person_nationality(
 
     Returns {"nationality": str, "source": str, "confidence": str, "candidates": list[str]}.
     """
-    from .mrz import passport_summary
-    from .nationality import detect_nationality_detailed, normalize_nationality
-    from .ocr import OcrConfig
-    from .readers import ReadOptions, read_document
-    from . import visa_files
+    from .nationality import normalize_nationality
 
     candidates: list[str] = []
     primary = ""
@@ -856,71 +930,12 @@ def detect_person_nationality(
                     primary_source = src
                     primary_conf = conf
 
-    # 1. Stored documents (prioritize passport, then visa, then other)
     if store is not None and person.docs:
-        cfg = ocr_cfg or OcrConfig()
-        kind_rank = {"passport": 0, "visa": 1, "ticket": 2, "other": 3}
-        ordered_docs = sorted(person.docs, key=lambda d: kind_rank.get(str(d.get("kind", "")), 9))
-        for doc_rec in ordered_docs:
-            path = store.doc_path(doc_rec)
-            if not path.is_file():
-                continue
-            kind = str(doc_rec.get("kind") or "other")
-            try:
-                if kind == "passport":
-                    info = read_document(path, cfg, ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=True, deskew=cfg.deskew))
-                    if info.text.strip():
-                        ps = passport_summary(info.text)
-                        det = detect_nationality_detailed(info.text, include_weak=True)
-                        nat = ps.get("nationality") or det["nationality"]
-                        if nat:
-                            src_tag = det["source"] or ("mrz" if ps.get("mrz") not in ("not found", "") else "text")
-                            _record(nat, f"{kind} document ({src_tag})", det["confidence"] or "high", det["candidates"])
-                else:
-                    texts, _err = visa_files.read_page_texts(path, cfg, ocr_pages=10)
-                    joined = "\n".join(t for t in texts if t and t.strip())
-                    if not joined.strip():
-                        info = read_document(path, cfg, ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=True, deskew=cfg.deskew))
-                        joined = info.text
-                    if joined.strip():
-                        ex = visa_files.extract_visa_page_info(joined) if kind == "visa" else None
-                        det = detect_nationality_detailed(joined, include_weak=True)
-                        nat = (ex.nationality if ex else "") or det["nationality"]
-                        if nat:
-                            src_tag = det["source"] or "label"
-                            _record(nat, f"{kind} document ({src_tag})", det["confidence"] or "high", det["candidates"])
-            except Exception as exc:
-                log.debug("Nationality scan skipped %s: %s", path, exc)
-            if primary:
-                break
-
-    # 2. Candidate info sheets
+        _detect_nat_from_docs(person, store, ocr_cfg, _record)
     if not primary and sheet_sources:
-        try:
-            from .candidate_lookup import match_candidate_in_sources
-            hits, _errs = match_candidate_in_sources(
-                sheet_sources,
-                name=person.name,
-                passport_no=person.passport_no,
-                threshold=0.55,
-                limit=5,
-            )
-            for h in hits:
-                raw_nat = h.field_map().get("nationality", "")
-                if raw_nat:
-                    _record(raw_nat, "candidate sheet", "medium")
-                    break
-        except Exception as exc:
-            log.debug("Candidate sheet nationality lookup failed: %s", exc)
-
-    # 3. Notes and extra fields (strong/medium cues only to avoid noise)
+        _detect_nat_from_sheets(person, sheet_sources, _record)
     if not primary:
-        blob_parts = [person.notes or "", *(str(v) for v in (person.extra or {}).values() if v)]
-        blob = "\n".join(p for p in blob_parts if p.strip())
-        if blob.strip():
-            det = detect_nationality_detailed(blob, include_weak=False)
-            if det["nationality"]:
-                _record(det["nationality"], "notes", det["confidence"] or "medium", det["candidates"])
+        _detect_nat_from_notes(person, _record)
 
     return {
         "nationality": primary,

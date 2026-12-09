@@ -10,7 +10,7 @@ from typing import Callable, Sequence
 from ..core import candidate_lookup as CL
 from ..core import candidate_profile as CP
 from ..core.sheets import SheetError
-from .widgets import FolderEntry, ScrollFrame, Tooltip, confirm, error, modal
+from .widgets import FolderEntry, ScrollFrame, Tooltip, confirm, error, modal, safe_after_cancel
 
 
 def _summarize_sheets(rec: dict) -> str:
@@ -33,181 +33,199 @@ def _summarize_columns(rec: dict) -> str:
     return f"{cols[0]}, {cols[1]} (+{len(cols) - 2})"
 
 
-def _build_sheet_source_dialog(
-    parent: tk.Misc,
-    app,
-    record: dict,
-    *,
-    new: bool = False,
-) -> tuple[tk.Toplevel, dict]:
-    """Build the Excel/CSV source modal and return `(top, state)`."""
-    working = CL.normalize_sheet_source(record)
-    top, body = modal(
-        parent,
-        "Add Excel / CSV Source" if new else "Edit Excel / CSV Source",
-        width=660,
-        height=620,
-    )
-    top.minsize(560, 480)
-    top.resizable(True, True)
-    top.transient(parent.winfo_toplevel())
+class SheetSourceDialog:
+    """Modal configuration window for one Excel/CSV source with dynamic sheet and column selection."""
 
-    result: dict[str, dict | None] = {"rec": None}
+    def __init__(self, parent: tk.Misc, app, record: dict, *, new: bool = False) -> None:
+        self.app = app
+        self.new = new
+        working = CL.normalize_sheet_source(record)
+        self.top, self.body = modal(
+            parent,
+            "Add Excel / CSV Source" if new else "Edit Excel / CSV Source",
+            width=660,
+            height=620,
+        )
+        self.top.minsize(560, 480)
+        self.top.resizable(True, True)
+        self.top.transient(parent.winfo_toplevel())
 
-    path_var = tk.StringVar(value=working["path"])
-    label_var = tk.StringVar(value=working["label"])
-    hdr_var = tk.StringVar(value=str(working["header_row"]))
-    all_sheets_var = tk.BooleanVar(value=bool(working["all_sheets"]))
-    enabled_var = tk.BooleanVar(value=bool(working["enabled"]))
-    custom_tab_var = tk.StringVar()
-    custom_col_var = tk.StringVar()
-    col_filter_var = tk.StringVar()
-    status_var = tk.StringVar(value="Pick an Excel (.xlsx / .xlsm) or CSV file to load its sheets and columns.")
-    summary_var = tk.StringVar()
+        self.result: dict[str, dict | None] = {"rec": None}
+        self.path_var = tk.StringVar(value=working["path"])
+        self.label_var = tk.StringVar(value=working["label"])
+        self.hdr_var = tk.StringVar(value=str(working["header_row"]))
+        self.all_sheets_var = tk.BooleanVar(value=bool(working["all_sheets"]))
+        self.enabled_var = tk.BooleanVar(value=bool(working["enabled"]))
+        self.custom_tab_var = tk.StringVar()
+        self.custom_col_var = tk.StringVar()
+        self.col_filter_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="Pick an Excel (.xlsx / .xlsm) or CSV file to load its sheets and columns.")
+        self.summary_var = tk.StringVar()
 
-    selected_sheets: list[str] = list(working["sheets"])
-    selected_cols: list[str] = list(working["columns"])
-    custom_tabs: list[str] = []
-    custom_cols: list[str] = []
+        self.selected_sheets: list[str] = list(working["sheets"])
+        self.selected_cols: list[str] = list(working["columns"])
+        self.custom_tabs: list[str] = []
+        self.custom_cols: list[str] = []
 
-    state: dict = {
-        "all_tabs": [],
-        "cols_by_tab": {},
-        "inspect_job": None,
-        "sheet_vars": {},
-        "col_vars": {},
-        "error": "",
-        "result": result,
-    }
+        self.state: dict = {
+            "all_tabs": [],
+            "cols_by_tab": {},
+            "inspect_job": None,
+            "sheet_vars": {},
+            "col_vars": {},
+            "error": "",
+            "result": self.result,
+        }
 
-    # --- Top file & header controls ---
-    top_box = ttk.LabelFrame(body, text="Spreadsheet File", padding=(10, 6))
-    top_box.pack(fill="x", pady=(0, 6))
-    top_box.columnconfigure(1, weight=1)
+        self._build_file_section()
+        self._build_bottom_bar()
+        self._build_sheets_section()
+        self._build_columns_section()
+        self._bind_events()
 
-    ttk.Label(top_box, text="File:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
-    fe = FolderEntry(
-        top_box,
-        path_var,
-        kind="file",
-        filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All files", "*.*")],
-        width=44,
-        title="Choose Excel / CSV spreadsheet",
-    )
-    fe.grid(row=0, column=1, columnspan=3, sticky="ew", pady=2)
+        self._inspect_now()
+        self.top.update_idletasks()
 
-    ttk.Label(top_box, text="Label:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
-    lbl_entry = ttk.Entry(top_box, textvariable=label_var, width=28)
-    lbl_entry.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=2)
-    Tooltip(lbl_entry, "Optional friendly name (defaults to filename)")
+    # ------------------------------------------------------------------ UI builders
+    def _build_file_section(self) -> None:
+        top_box = ttk.LabelFrame(self.body, text="Spreadsheet File", padding=(10, 6))
+        top_box.pack(fill="x", pady=(0, 6))
+        top_box.columnconfigure(1, weight=1)
 
-    ttk.Label(top_box, text="Header row:").grid(row=1, column=2, sticky="w", padx=(0, 6), pady=2)
-    hdr_row_ctl = ttk.Frame(top_box)
-    hdr_row_ctl.grid(row=1, column=3, sticky="e", pady=2)
-    hdr_spin = ttk.Spinbox(hdr_row_ctl, from_=1, to=50, width=5, textvariable=hdr_var)
-    hdr_spin.pack(side="left")
-    reload_btn = ttk.Button(hdr_row_ctl, text="↻ Reload", style="Tiny.TButton")
-    reload_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(top_box, text="File:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        fe = FolderEntry(
+            top_box,
+            self.path_var,
+            kind="file",
+            filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All files", "*.*")],
+            width=44,
+            title="Choose Excel / CSV spreadsheet",
+        )
+        fe.grid(row=0, column=1, columnspan=3, sticky="ew", pady=2)
 
-    ttk.Checkbutton(top_box, text="Enabled for lookups", variable=enabled_var).grid(
-        row=2, column=1, sticky="w", pady=(2, 0),
-    )
-    status_lbl = ttk.Label(top_box, textvariable=status_var, style="Muted.TLabel", wraplength=590, justify="left")
-    status_lbl.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(top_box, text="Label:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
+        lbl_entry = ttk.Entry(top_box, textvariable=self.label_var, width=28)
+        lbl_entry.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=2)
+        Tooltip(lbl_entry, "Optional friendly name (defaults to filename)")
 
-    # --- Bottom summary & action buttons (packed BEFORE expanding boxes so they never clip) ---
-    btns = ttk.Frame(body)
-    btns.pack(side="bottom", fill="x", pady=(6, 0))
-    save_btn = ttk.Button(btns, text="＋ Add source" if new else "Save", style="Accent.TButton")
-    save_btn.pack(side="right")
-    cancel_btn = ttk.Button(btns, text="Cancel", command=top.destroy)
-    cancel_btn.pack(side="right", padx=(0, 6))
+        ttk.Label(top_box, text="Header row:").grid(row=1, column=2, sticky="w", padx=(0, 6), pady=2)
+        hdr_row_ctl = ttk.Frame(top_box)
+        hdr_row_ctl.grid(row=1, column=3, sticky="e", pady=2)
+        ttk.Spinbox(hdr_row_ctl, from_=1, to=50, width=5, textvariable=self.hdr_var).pack(side="left")
+        self.reload_btn = ttk.Button(
+            hdr_row_ctl, text="↻ Reload", style="Tiny.TButton",
+            command=lambda: self._inspect_now(clear_cache=True),
+        )
+        self.reload_btn.pack(side="left", padx=(6, 0))
 
-    summary_lbl = ttk.Label(body, textvariable=summary_var, style="Muted.TLabel", wraplength=610, justify="left")
-    summary_lbl.pack(side="bottom", anchor="w", pady=(2, 4))
+        ttk.Checkbutton(top_box, text="Enabled for lookups", variable=self.enabled_var).grid(
+            row=2, column=1, sticky="w", pady=(2, 0),
+        )
+        ttk.Label(
+            top_box, textvariable=self.status_var, style="Muted.TLabel", wraplength=590, justify="left",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
-    state["save_btn"] = save_btn
-    state["cancel_btn"] = cancel_btn
+    def _build_bottom_bar(self) -> None:
+        # Packed before expanding boxes so action buttons never clip
+        btns = ttk.Frame(self.body)
+        btns.pack(side="bottom", fill="x", pady=(6, 0))
+        self.save_btn = ttk.Button(
+            btns, text="＋ Add source" if self.new else "Save", style="Accent.TButton", command=self._save,
+        )
+        self.save_btn.pack(side="right")
+        self.cancel_btn = ttk.Button(btns, text="Cancel", command=self.top.destroy)
+        self.cancel_btn.pack(side="right", padx=(0, 6))
 
-    # --- Sheets / Tabs section ---
-    sheets_box = ttk.LabelFrame(body, text="Sheets / Tabs (leave unchecked = first tab)", padding=(8, 6))
-    sheets_box.pack(fill="both", expand=True, pady=(0, 6))
+        ttk.Label(
+            self.body, textvariable=self.summary_var, style="Muted.TLabel", wraplength=610, justify="left",
+        ).pack(side="bottom", anchor="w", pady=(2, 4))
 
-    s_bar = ttk.Frame(sheets_box)
-    s_bar.pack(fill="x", pady=(0, 4))
-    all_chk = ttk.Checkbutton(s_bar, text="Search all sheets in this workbook", variable=all_sheets_var)
-    all_chk.pack(side="left")
-    s_sel_all_btn = ttk.Button(s_bar, text="Select all", style="Tiny.TButton")
-    s_sel_all_btn.pack(side="right")
-    s_clear_btn = ttk.Button(s_bar, text="Clear (first)", style="Tiny.TButton")
-    s_clear_btn.pack(side="right", padx=(0, 4))
+        self.state["save_btn"] = self.save_btn
+        self.state["cancel_btn"] = self.cancel_btn
 
-    s_scroll = ScrollFrame(sheets_box)
-    s_scroll.pack(fill="both", expand=True)
-    if hasattr(s_scroll, "canvas"):
-        s_scroll.canvas.configure(height=80)
+    def _build_sheets_section(self) -> None:
+        sheets_box = ttk.LabelFrame(self.body, text="Sheets / Tabs (leave unchecked = first tab)", padding=(8, 6))
+        sheets_box.pack(fill="both", expand=True, pady=(0, 6))
 
-    s_add_bar = ttk.Frame(sheets_box)
-    s_add_bar.pack(fill="x", pady=(4, 0))
-    ttk.Label(s_add_bar, text="Add tab:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
-    s_add_entry = ttk.Entry(s_add_bar, textvariable=custom_tab_var, width=26)
-    s_add_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-    s_add_btn = ttk.Button(s_add_bar, text="＋ Add", style="Tiny.TButton")
-    s_add_btn.pack(side="left")
+        s_bar = ttk.Frame(sheets_box)
+        s_bar.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(s_bar, text="Search all sheets in this workbook", variable=self.all_sheets_var).pack(side="left")
+        ttk.Button(s_bar, text="Select all", style="Tiny.TButton", command=self._select_all_sheets).pack(side="right")
+        ttk.Button(s_bar, text="Clear (first)", style="Tiny.TButton", command=self._clear_sheets).pack(side="right", padx=(0, 4))
 
-    # --- Columns section ---
-    cols_box = ttk.LabelFrame(body, text="Lookup Columns (leave unchecked = auto-detect)", padding=(8, 6))
-    cols_box.pack(fill="both", expand=True, pady=(0, 4))
+        self.s_scroll = ScrollFrame(sheets_box)
+        self.s_scroll.pack(fill="both", expand=True)
+        if hasattr(self.s_scroll, "canvas"):
+            self.s_scroll.canvas.configure(height=80)
 
-    c_bar = ttk.Frame(cols_box)
-    c_bar.pack(fill="x", pady=(0, 4))
-    ttk.Label(c_bar, text="Filter:").pack(side="left", padx=(0, 4))
-    c_filter_entry = ttk.Entry(c_bar, textvariable=col_filter_var, width=22)
-    c_filter_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-    c_sel_all_btn = ttk.Button(c_bar, text="Select all", style="Tiny.TButton")
-    c_sel_all_btn.pack(side="right")
-    c_clear_btn = ttk.Button(c_bar, text="Clear (auto)", style="Tiny.TButton")
-    c_clear_btn.pack(side="right", padx=(0, 4))
+        s_add_bar = ttk.Frame(sheets_box)
+        s_add_bar.pack(fill="x", pady=(4, 0))
+        ttk.Label(s_add_bar, text="Add tab:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        s_add_entry = ttk.Entry(s_add_bar, textvariable=self.custom_tab_var, width=26)
+        s_add_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        s_add_entry.bind("<Return>", self._add_custom_tab)
+        ttk.Button(s_add_bar, text="＋ Add", style="Tiny.TButton", command=self._add_custom_tab).pack(side="left")
 
-    c_scroll = ScrollFrame(cols_box)
-    c_scroll.pack(fill="both", expand=True)
-    if hasattr(c_scroll, "canvas"):
-        c_scroll.canvas.configure(height=120)
+    def _build_columns_section(self) -> None:
+        cols_box = ttk.LabelFrame(self.body, text="Lookup Columns (leave unchecked = auto-detect)", padding=(8, 6))
+        cols_box.pack(fill="both", expand=True, pady=(0, 4))
 
-    c_add_bar = ttk.Frame(cols_box)
-    c_add_bar.pack(fill="x", pady=(4, 0))
-    ttk.Label(c_add_bar, text="Add column:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
-    c_add_entry = ttk.Entry(c_add_bar, textvariable=custom_col_var, width=26)
-    c_add_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
-    c_add_btn = ttk.Button(c_add_bar, text="＋ Add", style="Tiny.TButton")
-    c_add_btn.pack(side="left")
+        c_bar = ttk.Frame(cols_box)
+        c_bar.pack(fill="x", pady=(0, 4))
+        ttk.Label(c_bar, text="Filter:").pack(side="left", padx=(0, 4))
+        ttk.Entry(c_bar, textvariable=self.col_filter_var, width=22).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(c_bar, text="Select all", style="Tiny.TButton", command=self._select_all_cols).pack(side="right")
+        ttk.Button(c_bar, text="Clear (auto)", style="Tiny.TButton", command=self._clear_cols).pack(side="right", padx=(0, 4))
 
-    # --- Helper logic ---
-    def _parse_header_row() -> int:
+        self.c_scroll = ScrollFrame(cols_box)
+        self.c_scroll.pack(fill="both", expand=True)
+        if hasattr(self.c_scroll, "canvas"):
+            self.c_scroll.canvas.configure(height=120)
+
+        c_add_bar = ttk.Frame(cols_box)
+        c_add_bar.pack(fill="x", pady=(4, 0))
+        ttk.Label(c_add_bar, text="Add column:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        c_add_entry = ttk.Entry(c_add_bar, textvariable=self.custom_col_var, width=26)
+        c_add_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        c_add_entry.bind("<Return>", self._add_custom_col)
+        ttk.Button(c_add_bar, text="＋ Add", style="Tiny.TButton", command=self._add_custom_col).pack(side="left")
+
+    def _bind_events(self) -> None:
+        self.path_var.trace_add("write", self._inspect_async)
+        self.hdr_var.trace_add("write", self._inspect_async)
+        self.all_sheets_var.trace_add("write", self._on_all_sheets_toggle)
+        self.col_filter_var.trace_add("write", lambda *_: self._rebuild_cols_ui())
+        self.top.bind("<Escape>", lambda _e: self.top.destroy())
+        self.top.bind("<Control-Return>", self._save)
+        self.top.bind("<Destroy>", self._on_destroy)
+
+    # ------------------------------------------------------------------ logic
+    def _parse_header_row(self) -> int:
         try:
-            return max(1, min(50, int(float(hdr_var.get() or 1))))
+            return max(1, min(50, int(float(self.hdr_var.get() or 1))))
         except (TypeError, ValueError):
             return 1
 
-    def _active_tabs_for_columns() -> list[str]:
-        all_tabs = state["all_tabs"]
+    def _active_tabs_for_columns(self) -> list[str]:
+        all_tabs = self.state["all_tabs"]
         if not all_tabs:
             return []
-        if all_sheets_var.get():
+        if self.all_sheets_var.get():
             return list(all_tabs)
-        if selected_sheets:
-            wanted = {s.casefold() for s in selected_sheets}
+        if self.selected_sheets:
+            wanted = {s.casefold() for s in self.selected_sheets}
             matched = [t for t in all_tabs if t.casefold() in wanted]
             return matched or [all_tabs[0]]
         return [all_tabs[0]]
 
-    def _update_summary() -> None:
-        s_txt = "All sheets" if all_sheets_var.get() else (
-            ", ".join(selected_sheets) if selected_sheets else "First sheet"
+    def _update_summary(self) -> None:
+        s_txt = "All sheets" if self.all_sheets_var.get() else (
+            ", ".join(self.selected_sheets) if self.selected_sheets else "First sheet"
         )
-        c_txt = ", ".join(selected_cols) if selected_cols else "Auto-detect"
-        summary_var.set(f"Active selection → Sheets: {s_txt}   |   Columns: {c_txt}")
+        c_txt = ", ".join(self.selected_cols) if self.selected_cols else "Auto-detect"
+        self.summary_var.set(f"Active selection → Sheets: {s_txt}   |   Columns: {c_txt}")
 
+    @staticmethod
     def _set_unique(target: list[str], item: str, add: bool) -> None:
         key = item.casefold()
         for existing in list(target):
@@ -216,74 +234,70 @@ def _build_sheet_source_dialog(
         if add:
             target.append(item)
 
-    def _rebuild_sheets_ui() -> None:
-        if not s_scroll.winfo_exists():
-            return
-        for w in s_scroll.body.winfo_children():
-            w.destroy()
-        state["sheet_vars"].clear()
-
-        candidates: list[str] = []
+    @staticmethod
+    def _unique_names(*groups: Sequence[str]) -> list[str]:
+        out: list[str] = []
         seen: set[str] = set()
-        for name in [*state["all_tabs"], *selected_sheets, *custom_tabs]:
-            s = name.strip()
-            if s and s.casefold() not in seen:
-                seen.add(s.casefold())
-                candidates.append(s)
+        for grp in groups:
+            for name in grp:
+                s = name.strip()
+                if s and s.casefold() not in seen:
+                    seen.add(s.casefold())
+                    out.append(s)
+        return out
 
+    def _rebuild_sheets_ui(self) -> None:
+        if not self.s_scroll.winfo_exists():
+            return
+        for w in self.s_scroll.body.winfo_children():
+            w.destroy()
+        self.state["sheet_vars"].clear()
+
+        candidates = self._unique_names(self.state["all_tabs"], self.selected_sheets, self.custom_tabs)
         if not candidates:
             ttk.Label(
-                s_scroll.body,
+                self.s_scroll.body,
                 text="No sheets loaded yet — browse for a file or add a tab name below.",
                 style="Muted.TLabel",
             ).pack(anchor="w", padx=4, pady=4)
-            _update_summary()
+            self._update_summary()
             return
 
-        selected_low = {s.casefold() for s in selected_sheets}
-        in_file_low = {s.casefold() for s in state["all_tabs"]}
-        is_all = bool(all_sheets_var.get())
-        s_scroll.body.columnconfigure(0, weight=1)
-        s_scroll.body.columnconfigure(1, weight=1)
+        selected_low = {s.casefold() for s in self.selected_sheets}
+        in_file_low = {s.casefold() for s in self.state["all_tabs"]}
+        is_all = bool(self.all_sheets_var.get())
+        self.s_scroll.body.columnconfigure(0, weight=1)
+        self.s_scroll.body.columnconfigure(1, weight=1)
 
         for idx, tab_name in enumerate(candidates):
             var = tk.BooleanVar(value=(tab_name.casefold() in selected_low))
-            state["sheet_vars"][tab_name] = var
+            self.state["sheet_vars"][tab_name] = var
             disp = tab_name if (not in_file_low or tab_name.casefold() in in_file_low) else f"{tab_name} (custom)"
-            chk = ttk.Checkbutton(s_scroll.body, text=disp, variable=var)
+            chk = ttk.Checkbutton(self.s_scroll.body, text=disp, variable=var)
             if is_all:
                 chk.configure(state="disabled")
             chk.grid(row=idx // 2, column=idx % 2, sticky="w", padx=6, pady=2)
 
             def on_toggle(*_a, name=tab_name, v=var) -> None:
-                _set_unique(selected_sheets, name, bool(v.get()))
-                _rebuild_cols_ui()
-                _update_summary()
+                self._set_unique(self.selected_sheets, name, bool(v.get()))
+                self._rebuild_cols_ui()
+                self._update_summary()
 
             var.trace_add("write", on_toggle)
 
-        s_scroll.bind_children()
-        _update_summary()
+        self.s_scroll.bind_children()
+        self._update_summary()
 
-    def _rebuild_cols_ui() -> None:
-        if not c_scroll.winfo_exists():
+    def _rebuild_cols_ui(self) -> None:
+        if not self.c_scroll.winfo_exists():
             return
-        for w in c_scroll.body.winfo_children():
+        for w in self.c_scroll.body.winfo_children():
             w.destroy()
-        state["col_vars"].clear()
+        self.state["col_vars"].clear()
 
-        active_tabs = _active_tabs_for_columns()
-        loaded_cols = CL.union_columns(state["cols_by_tab"], active_tabs)
-
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for col_name in [*loaded_cols, *selected_cols, *custom_cols]:
-            s = col_name.strip()
-            if s and s.casefold() not in seen:
-                seen.add(s.casefold())
-                candidates.append(s)
-
-        q = col_filter_var.get().strip().casefold()
+        loaded_cols = CL.union_columns(self.state["cols_by_tab"], self._active_tabs_for_columns())
+        candidates = self._unique_names(loaded_cols, self.selected_cols, self.custom_cols)
+        q = self.col_filter_var.get().strip().casefold()
         shown = [c for c in candidates if not q or q in c.casefold()]
 
         if not shown:
@@ -292,189 +306,168 @@ def _build_sheet_source_dialog(
                 if candidates and q
                 else "No columns loaded yet — browse for a file or add a column heading below."
             )
-            ttk.Label(c_scroll.body, text=msg, style="Muted.TLabel").pack(anchor="w", padx=4, pady=4)
-            _update_summary()
+            ttk.Label(self.c_scroll.body, text=msg, style="Muted.TLabel").pack(anchor="w", padx=4, pady=4)
+            self._update_summary()
             return
 
-        selected_low = {c.casefold() for c in selected_cols}
+        selected_low = {c.casefold() for c in self.selected_cols}
         in_file_low = {c.casefold() for c in loaded_cols}
-        c_scroll.body.columnconfigure(0, weight=1)
-        c_scroll.body.columnconfigure(1, weight=1)
+        self.c_scroll.body.columnconfigure(0, weight=1)
+        self.c_scroll.body.columnconfigure(1, weight=1)
 
         for idx, col_name in enumerate(shown):
             var = tk.BooleanVar(value=(col_name.casefold() in selected_low))
-            state["col_vars"][col_name] = var
+            self.state["col_vars"][col_name] = var
             disp = col_name if (not in_file_low or col_name.casefold() in in_file_low) else f"{col_name} (custom)"
-            chk = ttk.Checkbutton(c_scroll.body, text=disp, variable=var)
-            chk.grid(row=idx // 2, column=idx % 2, sticky="w", padx=6, pady=2)
+            ttk.Checkbutton(self.c_scroll.body, text=disp, variable=var).grid(
+                row=idx // 2, column=idx % 2, sticky="w", padx=6, pady=2,
+            )
 
             def on_toggle(*_a, name=col_name, v=var) -> None:
-                _set_unique(selected_cols, name, bool(v.get()))
-                _update_summary()
+                self._set_unique(self.selected_cols, name, bool(v.get()))
+                self._update_summary()
 
             var.trace_add("write", on_toggle)
 
-        c_scroll.bind_children()
-        _update_summary()
+        self.c_scroll.bind_children()
+        self._update_summary()
 
-    def _inspect_now(*_args, clear_cache: bool = False) -> None:
-        if state["inspect_job"] is not None:
-            try:
-                top.after_cancel(state["inspect_job"])
-            except Exception:
-                pass
-            state["inspect_job"] = None
+    def _inspect_now(self, *_args, clear_cache: bool = False) -> None:
+        if self.state["inspect_job"] is not None:
+            safe_after_cancel(self.top, self.state["inspect_job"])
+            self.state["inspect_job"] = None
         if clear_cache:
             CL.clear_caches()
-        raw_path = path_var.get().strip()
+        raw_path = self.path_var.get().strip()
         if not raw_path:
-            state["all_tabs"] = []
-            state["cols_by_tab"] = {}
-            state["error"] = ""
-            status_var.set("Pick an Excel (.xlsx / .xlsm) or CSV file to load its sheets and columns.")
-            _rebuild_sheets_ui()
-            _rebuild_cols_ui()
+            self.state["all_tabs"] = []
+            self.state["cols_by_tab"] = {}
+            self.state["error"] = ""
+            self.status_var.set("Pick an Excel (.xlsx / .xlsm) or CSV file to load its sheets and columns.")
+            self._rebuild_sheets_ui()
+            self._rebuild_cols_ui()
             return
 
         p = Path(raw_path)
         if not p.is_file():
-            state["all_tabs"] = []
-            state["cols_by_tab"] = {}
-            state["error"] = f"File not found: {raw_path}"
-            status_var.set(f"⚠ File not found: {p.name or raw_path}")
-            _rebuild_sheets_ui()
-            _rebuild_cols_ui()
+            self.state["all_tabs"] = []
+            self.state["cols_by_tab"] = {}
+            self.state["error"] = f"File not found: {raw_path}"
+            self.status_var.set(f"⚠ File not found: {p.name or raw_path}")
+            self._rebuild_sheets_ui()
+            self._rebuild_cols_ui()
             return
 
-        hdr = _parse_header_row()
+        hdr = self._parse_header_row()
         try:
             all_tabs, cols_by_tab = CL.inspect_workbook(str(p), header_row=hdr, all_sheets=True)
-            state["all_tabs"] = all_tabs
-            state["cols_by_tab"] = cols_by_tab
-            state["error"] = ""
+            self.state["all_tabs"] = all_tabs
+            self.state["cols_by_tab"] = cols_by_tab
+            self.state["error"] = ""
             total_cols = len(CL.union_columns(cols_by_tab))
-            status_var.set(f"✔ Loaded {p.name}: {len(all_tabs)} sheet(s), {total_cols} column(s) at row {hdr}.")
+            self.status_var.set(f"✔ Loaded {p.name}: {len(all_tabs)} sheet(s), {total_cols} column(s) at row {hdr}.")
         except SheetError as exc:
-            state["all_tabs"] = []
-            state["cols_by_tab"] = {}
-            state["error"] = str(exc)
-            status_var.set(f"⚠ {exc}")
+            self.state["all_tabs"] = []
+            self.state["cols_by_tab"] = {}
+            self.state["error"] = str(exc)
+            self.status_var.set(f"⚠ {exc}")
         except Exception as exc:
-            state["all_tabs"] = []
-            state["cols_by_tab"] = {}
-            state["error"] = str(exc)
-            status_var.set(f"⚠ Could not read file: {exc}")
+            self.state["all_tabs"] = []
+            self.state["cols_by_tab"] = {}
+            self.state["error"] = str(exc)
+            self.status_var.set(f"⚠ Could not read file: {exc}")
 
-        _rebuild_sheets_ui()
-        _rebuild_cols_ui()
+        self._rebuild_sheets_ui()
+        self._rebuild_cols_ui()
 
-    def _schedule_inspect(*_args) -> None:
-        if state["inspect_job"] is not None:
-            try:
-                top.after_cancel(state["inspect_job"])
-            except Exception:
-                pass
-        state["inspect_job"] = top.after(120, _inspect_now)
+    def _inspect_async(self, *_args) -> None:
+        if self.state["inspect_job"] is not None:
+            safe_after_cancel(self.top, self.state["inspect_job"])
+        self.state["inspect_job"] = self.top.after(120, self._inspect_now)
 
-    def _add_custom_tab(_e=None) -> None:
-        val = custom_tab_var.get().strip()
+    def _add_custom_tab(self, _e=None) -> None:
+        val = self.custom_tab_var.get().strip()
         if not val:
             return
         for part in CL.parse_multi_values(val):
-            _set_unique(custom_tabs, part, True)
-            _set_unique(selected_sheets, part, True)
-        custom_tab_var.set("")
-        all_sheets_var.set(False)
-        _rebuild_sheets_ui()
-        _rebuild_cols_ui()
+            self._set_unique(self.custom_tabs, part, True)
+            self._set_unique(self.selected_sheets, part, True)
+        self.custom_tab_var.set("")
+        self.all_sheets_var.set(False)
+        self._rebuild_sheets_ui()
+        self._rebuild_cols_ui()
 
-    def _add_custom_col(_e=None) -> None:
-        val = custom_col_var.get().strip()
+    def _add_custom_col(self, _e=None) -> None:
+        val = self.custom_col_var.get().strip()
         if not val:
             return
         for part in CL.parse_multi_values(val):
-            _set_unique(custom_cols, part, True)
-            _set_unique(selected_cols, part, True)
-        custom_col_var.set("")
-        _rebuild_cols_ui()
+            self._set_unique(self.custom_cols, part, True)
+            self._set_unique(self.selected_cols, part, True)
+        self.custom_col_var.set("")
+        self._rebuild_cols_ui()
 
-    def _select_all_sheets() -> None:
-        all_sheets_var.set(False)
-        for tab in state["all_tabs"]:
-            _set_unique(selected_sheets, tab, True)
-        _rebuild_sheets_ui()
-        _rebuild_cols_ui()
+    def _select_all_sheets(self) -> None:
+        self.all_sheets_var.set(False)
+        for tab in self.state["all_tabs"]:
+            self._set_unique(self.selected_sheets, tab, True)
+        self._rebuild_sheets_ui()
+        self._rebuild_cols_ui()
 
-    def _clear_sheets() -> None:
-        all_sheets_var.set(False)
-        selected_sheets.clear()
-        _rebuild_sheets_ui()
-        _rebuild_cols_ui()
+    def _clear_sheets(self) -> None:
+        self.all_sheets_var.set(False)
+        self.selected_sheets.clear()
+        self._rebuild_sheets_ui()
+        self._rebuild_cols_ui()
 
-    def _select_all_cols() -> None:
-        active_cols = CL.union_columns(state["cols_by_tab"], _active_tabs_for_columns())
-        q = col_filter_var.get().strip().casefold()
+    def _select_all_cols(self) -> None:
+        active_cols = CL.union_columns(self.state["cols_by_tab"], self._active_tabs_for_columns())
+        q = self.col_filter_var.get().strip().casefold()
         for col_name in active_cols:
             if not q or q in col_name.casefold():
-                _set_unique(selected_cols, col_name, True)
-        _rebuild_cols_ui()
+                self._set_unique(self.selected_cols, col_name, True)
+        self._rebuild_cols_ui()
 
-    def _clear_cols() -> None:
-        selected_cols.clear()
-        _rebuild_cols_ui()
+    def _clear_cols(self) -> None:
+        self.selected_cols.clear()
+        self._rebuild_cols_ui()
 
-    def _on_all_sheets_toggle(*_args) -> None:
-        _rebuild_sheets_ui()
-        _rebuild_cols_ui()
+    def _on_all_sheets_toggle(self, *_args) -> None:
+        self._rebuild_sheets_ui()
+        self._rebuild_cols_ui()
 
-    def _on_save(_e=None) -> None:
-        raw_path = path_var.get().strip()
+    def _save(self, _e=None) -> None:
+        raw_path = self.path_var.get().strip()
         if not raw_path:
-            error(top, "Choose an Excel or CSV file first.")
+            error(self.top, "Choose an Excel or CSV file first.")
             return
-        result["rec"] = CL.normalize_sheet_source({
+        self.result["rec"] = CL.normalize_sheet_source({
             "path": raw_path,
-            "sheets": [] if all_sheets_var.get() else list(selected_sheets),
-            "columns": list(selected_cols),
-            "header_row": _parse_header_row(),
-            "all_sheets": bool(all_sheets_var.get()),
-            "enabled": bool(enabled_var.get()),
-            "label": label_var.get().strip(),
+            "sheets": [] if self.all_sheets_var.get() else list(self.selected_sheets),
+            "columns": list(self.selected_cols),
+            "header_row": self._parse_header_row(),
+            "all_sheets": bool(self.all_sheets_var.get()),
+            "enabled": bool(self.enabled_var.get()),
+            "label": self.label_var.get().strip(),
         })
-        top.destroy()
+        self.top.destroy()
 
-    def _on_destroy(event) -> None:
-        if event.widget is top and state["inspect_job"] is not None:
-            try:
-                top.after_cancel(state["inspect_job"])
-            except Exception:
-                pass
-            state["inspect_job"] = None
+    def _on_destroy(self, event) -> None:
+        if event.widget is self.top and self.state["inspect_job"] is not None:
+            safe_after_cancel(self.top, self.state["inspect_job"])
+            self.state["inspect_job"] = None
 
-    reload_btn.configure(command=lambda: _inspect_now(clear_cache=True))
-    s_sel_all_btn.configure(command=_select_all_sheets)
-    s_clear_btn.configure(command=_clear_sheets)
-    s_add_btn.configure(command=_add_custom_tab)
-    s_add_entry.bind("<Return>", _add_custom_tab)
-    c_sel_all_btn.configure(command=_select_all_cols)
-    c_clear_btn.configure(command=_clear_cols)
-    c_add_btn.configure(command=_add_custom_col)
-    c_add_entry.bind("<Return>", _add_custom_col)
-    save_btn.configure(command=_on_save)
 
-    path_var.trace_add("write", _schedule_inspect)
-    hdr_var.trace_add("write", _schedule_inspect)
-    all_sheets_var.trace_add("write", _on_all_sheets_toggle)
-    col_filter_var.trace_add("write", lambda *_: _rebuild_cols_ui())
-
-    top.bind("<Escape>", lambda _e: top.destroy())
-    top.bind("<Control-Return>", _on_save)
-    top.bind("<Destroy>", _on_destroy)
-
-    # Populate immediately on open
-    _inspect_now()
-    top.update_idletasks()
-    return top, state
+def _build_sheet_source_dialog(
+    parent: tk.Misc,
+    app,
+    record: dict,
+    *,
+    new: bool = False,
+) -> tuple[tk.Toplevel, dict]:
+    """Build the Excel/CSV source modal and return `(top, state)`."""
+    dlg = SheetSourceDialog(parent, app, record, new=new)
+    return dlg.top, dlg.state
 
 
 def edit_sheet_source_dialog(
@@ -563,7 +556,7 @@ class CandidateSheetsEditor(ttk.Frame):
         for iid in self.tree.selection():
             try:
                 sel.append(self.tree.index(iid))
-            except Exception:
+            except tk.TclError:
                 pass
         self.tree.delete(*self.tree.get_children())
         for idx, rec in enumerate(self.records):

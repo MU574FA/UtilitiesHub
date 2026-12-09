@@ -99,16 +99,11 @@ def feature_path_keys(app) -> list[str]:
     return [opt.key for opt in feature_path_opts(app)]
 
 
-def build_folders_panel(parent, app, initial_filter: str = "") -> ttk.Frame:
-    """Build categorized path/folder pickers bound directly to Settings with live filter."""
-    container = ttk.Frame(parent)
-    container.pack(fill="x", pady=(6, 4))
-    groups = feature_path_groups(app)
-
-    vars_map: dict[str, tk.StringVar] = {}
-    reset_btns: dict[str, ttk.Button] = {}
-    guard = [False]
-
+def _build_filter_bar(
+    container: ttk.Frame,
+    initial_filter: str,
+    on_clear,
+) -> tuple[tk.StringVar, tk.StringVar, ttk.Combobox]:
     fbar = ttk.Frame(container)
     fbar.pack(fill="x", pady=(0, 6))
     ttk.Label(fbar, text="Filter:").pack(side="left", padx=(0, 6))
@@ -119,19 +114,72 @@ def build_folders_panel(parent, app, initial_filter: str = "") -> ttk.Frame:
 
     ttk.Label(fbar, text="Type:").pack(side="left", padx=(10, 4))
     type_var = tk.StringVar(value=_TYPE_FILTERS[0][0])
-    type_cb = ttk.Combobox(fbar, textvariable=type_var, values=[lbl for lbl, _ in _TYPE_FILTERS],
-                           state="readonly", width=15)
+    type_cb = ttk.Combobox(
+        fbar, textvariable=type_var, values=[lbl for lbl, _ in _TYPE_FILTERS], state="readonly", width=15,
+    )
     type_cb.pack(side="left")
+    ttk.Button(fbar, text="Clear", style="Tiny.TButton", command=on_clear).pack(side="left", padx=(6, 0))
+    return filter_var, type_var, type_cb
 
-    def clear_filters() -> None:
-        filter_var.set("")
-        type_var.set(_TYPE_FILTERS[0][0])
-        rebuild_cards()
 
-    ttk.Button(fbar, text="Clear", style="Tiny.TButton", command=clear_filters).pack(side="left", padx=(6, 0))
+def _render_opt_row(
+    card: ttk.LabelFrame,
+    app,
+    title: str,
+    opt: Opt,
+    vars_map: dict[str, tk.StringVar],
+    reset_btns: dict[str, ttk.Button],
+    guard: list[bool],
+    paint_reset,
+) -> None:
+    row = ttk.Frame(card)
+    row.pack(fill="x", pady=(2, 4))
+    head = ttk.Frame(row)
+    head.pack(fill="x")
+    ttk.Label(head, text=opt.label).pack(side="left")
 
-    cards_host = ttk.Frame(container)
-    cards_host.pack(fill="x")
+    rb = ttk.Button(
+        head, text="↺", width=2, style="Tiny.TButton",
+        command=lambda k=opt.key: app.settings.reset(k),
+    )
+    rb.pack(side="right")
+    Tooltip(rb, "Reset to default")
+
+    badge = _KIND_BADGES.get(opt.kind, opt.kind.title())
+    ttk.Label(head, text=badge, style="Muted.TLabel").pack(side="right", padx=(6, 6))
+
+    var = tk.StringVar(value=str(app.settings.get(opt.key, "") or ""))
+    kind_arg = "dir" if opt.kind == "folder" else opt.kind
+    fe = FolderEntry(
+        row, var, kind_arg, opt.filetypes, width=44,
+        open_button=(opt.kind == "folder"), title=f"{title} — {opt.label}",
+    )
+    fe.pack(fill="x", pady=(2, 0))
+    if opt.help:
+        Tooltip(fe.entry, opt.help)
+
+    vars_map[opt.key] = var
+    reset_btns[opt.key] = rb
+
+    def on_write(*_a, k=opt.key, v=var) -> None:
+        if guard[0]:
+            return
+        app.settings.set(k, v.get().strip())
+        paint_reset(k)
+
+    var.trace_add("write", on_write)
+    paint_reset(opt.key)
+
+
+def build_folders_panel(parent, app, initial_filter: str = "") -> ttk.Frame:
+    """Build categorized path/folder pickers bound directly to Settings with live filter."""
+    container = ttk.Frame(parent)
+    container.pack(fill="x", pady=(6, 4))
+    groups = feature_path_groups(app)
+
+    vars_map: dict[str, tk.StringVar] = {}
+    reset_btns: dict[str, ttk.Button] = {}
+    guard = [False]
 
     def paint_reset(key: str) -> None:
         btn = reset_btns.get(key)
@@ -153,54 +201,29 @@ def build_folders_panel(parent, app, initial_filter: str = "") -> ttk.Frame:
             if not kind_opts:
                 continue
             group_hit = bool(q and q in f"{title} {gid}".lower())
-            if not q or group_hit:
-                matched = kind_opts
-            else:
-                matched = [o for o in kind_opts if q in f"{o.label} {o.help} {o.key} {o.section}".lower()]
+            matched = kind_opts if (not q or group_hit) else [
+                o for o in kind_opts if q in f"{o.label} {o.help} {o.key} {o.section}".lower()
+            ]
             if not matched:
                 continue
 
             shown_cards += 1
             card = ttk.LabelFrame(cards_host, text=f"{icon}  {title}", padding=(10, 6))
             card.pack(fill="x", pady=4)
-
             for opt in matched:
-                row = ttk.Frame(card)
-                row.pack(fill="x", pady=(2, 4))
-                head = ttk.Frame(row)
-                head.pack(fill="x")
-                ttk.Label(head, text=opt.label).pack(side="left")
-
-                rb = ttk.Button(head, text="↺", width=2, style="Tiny.TButton",
-                                command=lambda k=opt.key: app.settings.reset(k))
-                rb.pack(side="right")
-                Tooltip(rb, "Reset to default")
-
-                badge = _KIND_BADGES.get(opt.kind, opt.kind.title())
-                ttk.Label(head, text=badge, style="Muted.TLabel").pack(side="right", padx=(6, 6))
-
-                var = tk.StringVar(value=str(app.settings.get(opt.key, "") or ""))
-                kind_arg = "dir" if opt.kind == "folder" else opt.kind
-                fe = FolderEntry(row, var, kind_arg, opt.filetypes, width=44,
-                                 open_button=(opt.kind == "folder"), title=f"{title} — {opt.label}")
-                fe.pack(fill="x", pady=(2, 0))
-                if opt.help:
-                    Tooltip(fe.entry, opt.help)
-
-                vars_map[opt.key] = var
-                reset_btns[opt.key] = rb
-
-                def on_write(*_a, k=opt.key, v=var) -> None:
-                    if guard[0]:
-                        return
-                    app.settings.set(k, v.get().strip())
-                    paint_reset(k)
-
-                var.trace_add("write", on_write)
-                paint_reset(opt.key)
+                _render_opt_row(card, app, title, opt, vars_map, reset_btns, guard, paint_reset)
 
         if not shown_cards:
             ttk.Label(cards_host, text="No matching folders or paths.", style="Muted.TLabel").pack(anchor="w", pady=8)
+
+    def clear_filters() -> None:
+        filter_var.set("")
+        type_var.set(_TYPE_FILTERS[0][0])
+        rebuild_cards()
+
+    filter_var, type_var, type_cb = _build_filter_bar(container, initial_filter, clear_filters)
+    cards_host = ttk.Frame(container)
+    cards_host.pack(fill="x")
 
     filter_var.trace_add("write", lambda *_: rebuild_cards())
     type_cb.bind("<<ComboboxSelected>>", lambda _e: rebuild_cards())

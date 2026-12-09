@@ -189,6 +189,13 @@ class FilePicker(Tool):
         paned.add(left, weight=1)
         paned.add(right, weight=3)
 
+        self._build_names_pane(left)
+        self._build_options_form(right)
+        self._build_actions_bar(right)
+        self._build_results_table(right)
+        self._names_modified()
+
+    def _build_names_pane(self, left: ttk.Frame) -> None:
         ttk.Label(left, text="Names (one per line)", style="H3.TLabel").pack(anchor="w")
         self.names_text = tk.Text(left, width=24, height=12, wrap="none", undo=True)
         style_text(left, self.names_text)
@@ -203,24 +210,26 @@ class FilePicker(Tool):
         self.count_lbl.pack(anchor="w")
         self.names_text.bind("<<Modified>>", self._names_modified)
 
+    def _track_var(self, key: str, kind=tk.StringVar) -> tk.Variable:
+        v = kind(value=self.get(key))
+        v.trace_add("write", lambda *_a, k=key, vv=v: self.put(k, vv.get()))
+        self.vars[key] = v
+        return v
+
+    def _build_options_form(self, right: ttk.Frame) -> None:
         form = ttk.Frame(right)
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
         self.vars: dict[str, tk.Variable] = {}
 
-        def var(key, kind=tk.StringVar):
-            v = kind(value=self.get(key))
-            v.trace_add("write", lambda *_a, k=key, vv=v: self.put(k, vv.get()))
-            self.vars[key] = v
-            return v
-
         row = 0
         for label, key in (("Source", "source"), ("Destination", "dest")):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6), pady=2)
-            v = var(key)
+            v = self._track_var(key)
             FolderEntry(form, v, "dir", width=30, open_button=True).grid(row=row, column=1, sticky="ew", pady=2)
             self.sync_var(key, v)
             row += 1
+
         opts = ttk.Frame(form)
         opts.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(3, 2))
         ttk.Label(opts, text="Match").pack(side="left")
@@ -230,19 +239,21 @@ class FilePicker(Tool):
         cb.pack(side="left", padx=4)
         cb.bind("<<ComboboxSelected>>", lambda e: self.put("mode", next(k for k, l in MODES if l == mv.get())))
         ttk.Label(opts, text="Fuzzy %").pack(side="left", padx=(6, 2))
-        ttk.Spinbox(opts, from_=50, to=100, width=4, textvariable=var("threshold", tk.IntVar)).pack(side="left")
+        ttk.Spinbox(opts, from_=50, to=100, width=4, textvariable=self._track_var("threshold", tk.IntVar)).pack(side="left")
         ttk.Label(opts, text="Exts").pack(side="left", padx=(6, 2))
-        ttk.Entry(opts, width=11, textvariable=var("extensions")).pack(side="left")
+        ttk.Entry(opts, width=11, textvariable=self._track_var("extensions")).pack(side="left")
+
         opts2 = ttk.Frame(form)
         opts2.grid(row=row + 1, column=0, columnspan=2, sticky="ew")
         for text, key in (("Sub-folders", "recursive"), ("Ignore case/accents", "ignore_case"),
                           ("Folder per name", "subfolder_per_name")):
-            ttk.Checkbutton(opts2, text=text, variable=var(key, tk.BooleanVar)).pack(side="left", padx=(0, 6))
+            ttk.Checkbutton(opts2, text=text, variable=self._track_var(key, tk.BooleanVar)).pack(side="left", padx=(0, 6))
         av = tk.StringVar(value=self.get("action"))
         av.trace_add("write", lambda *_: self.put("action", av.get()))
         ttk.Radiobutton(opts2, text="Copy", value="copy", variable=av).pack(side="left", padx=(6, 2))
         ttk.Radiobutton(opts2, text="Move", value="move", variable=av).pack(side="left")
 
+    def _build_actions_bar(self, right: ttk.Frame) -> None:
         act = ttk.Frame(right)
         act.pack(fill="x", pady=(4, 4))
         prev_b = ttk.Button(act, text="🔍 Preview", style="Accent.TButton", command=self.preview)
@@ -267,6 +278,7 @@ class FilePicker(Tool):
         self.summary = ttk.Label(right, style="Muted.TLabel")
         self.summary.pack(anchor="w")
 
+    def _build_results_table(self, right: ttk.Frame) -> None:
         self.table = DataTable(right, [("sel", "✔", 34, "center"), ("name", "Name", 140), ("file", "File", 200),
                                        ("score", "Match", 55, "e"), ("size", "Size", 65, "e"), ("folder", "Folder", 180)],
                                searchable=True, on_double=self.toggle_row, stretch="folder")
@@ -274,13 +286,12 @@ class FilePicker(Tool):
         self.table.tag_colors(off="muted", miss="err")
         m = self.table.menu
         m.add_separator()
-        m.add_command(label="Toggle selected ✔", command=lambda: [self.toggle_row(i) for i in self.table.selection()])
+        m.add_command(label="Toggle selected ✔", command=lambda: self.each_selected(self.table, self.toggle_row))
         m.add_command(label="🖨 Print selected…", command=self.print_selected_rows)
         m.add_command(label="🖨 Quick print (default printer)", command=self.quick_print_selected)
         m.add_separator()
         m.add_command(label="Open file", command=lambda: self._each_selected(lambda h: open_path(h.path)))
         m.add_command(label="Show in folder", command=lambda: self._each_selected(lambda h: reveal(h.path)))
-        self._names_modified()
 
     # ------------------------------------------------------------------ names
     def names(self) -> list[str]:
@@ -401,9 +412,7 @@ class FilePicker(Tool):
             self.table.update_row(iid, self._row(h), tags=() if h.selected else ("off",))
 
     def _each_selected(self, fn) -> None:
-        for iid in self.table.selection():
-            if iid in self.rows:
-                fn(self.rows[iid])
+        self.each_selected(self.table, lambda iid: iid in self.rows and fn(self.rows[iid]))
 
     def apply(self) -> None:
         chosen = [h for h in self.rows.values() if h.selected]

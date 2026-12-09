@@ -11,18 +11,30 @@ Names are compared tolerant of word order, typos, passport vs. short names, and 
 """
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
 from .dates import find_dates
 from .fuzzy import lev_ratio, name_score, prep_name
-from .sheets import Book, SheetError, Table, cell_text, guess_name_column, load_book
+from .sheets import (
+    Book,
+    SheetError,
+    Table,
+    cell_text,
+    clear_book_cache,
+    digits_only,
+    guess_name_column,
+    load_book_cached,
+)
 from .textutil import has_arabic
 
-_cache: dict[tuple, tuple[float, Table]] = {}
-_book_cache: dict[str, tuple[float, Book]] = {}
+log = logging.getLogger(__name__)
+_cache_lock = threading.RLock()
+_cache: dict[tuple, tuple[tuple[int, int], Table]] = {}
 
 _PLACEHOLDER_COL_RE = re.compile(r"^Column\s+\d+$", re.I)
 _AR_TO_EN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
@@ -38,8 +50,9 @@ _NAT_HDR = re.compile(r"national|country|citizenship|الجنسية", re.I)
 
 def clear_caches() -> None:
     """Clear cached workbooks and tables."""
-    _cache.clear()
-    _book_cache.clear()
+    with _cache_lock:
+        _cache.clear()
+    clear_book_cache()
 
 
 @dataclass
@@ -279,12 +292,11 @@ def resolve_tool_sheet_sources(
     return candidates[0] if candidates else []
 
 
-def _norm_passport(value: str) -> str:
+def norm_passport(value: str) -> str:
     return re.sub(r"[^0-9A-Za-z]+", "", value or "").upper()
 
 
-def _digits(value: str) -> str:
-    return re.sub(r"\D", "", (value or "").translate(_AR_TO_EN_DIGITS))
+_norm_passport = norm_passport
 
 
 def _norm_date(value: str) -> str:
@@ -298,18 +310,8 @@ def _norm_date(value: str) -> str:
     return found[0].isoformat() if found else ""
 
 
-def _load_book_cached(path: str) -> Book:
-    p = Path(path)
-    if not p.is_file():
-        raise SheetError(f"The sheet was not found: {path}")
-    key = str(p)
-    mtime = p.stat().st_mtime
-    cached = _book_cache.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    book = load_book(p)
-    _book_cache[key] = (mtime, book)
-    return book
+def _load_book_cached(path: str | Path) -> Book:
+    return load_book_cached(path)
 
 
 def _table(path: str, sheet: str, header_row: int) -> Table:
@@ -318,15 +320,20 @@ def _table(path: str, sheet: str, header_row: int) -> Table:
         raise SheetError(f"The sheet was not found: {path}")
     hdr = max(1, int(header_row or 1))
     key = (str(p), sheet, hdr)
-    mtime = p.stat().st_mtime
-    cached = _cache.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1]
+    st = p.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    with _cache_lock:
+        cached = _cache.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
     book = _load_book_cached(path)
     if sheet and sheet not in book.sheets:
         raise SheetError(f"The sheet has no tab called '{sheet}'. Tabs: {', '.join(book.names)}")
     table = book.table(sheet or None, hdr - 1)
-    _cache[key] = (mtime, table)
+    with _cache_lock:
+        _cache[key] = (sig, table)
+        while len(_cache) > 64:
+            _cache.pop(next(iter(_cache)))
     return table
 
 
@@ -483,7 +490,7 @@ def _passport_name_score(target, cand) -> tuple[float, str]:
     return base, "name"
 
 
-def _score_cell_value(query: str, cell_val: str, *, use_passport_name: bool = False) -> tuple[float, str]:
+def score_cell_value(query: str, cell_val: str, *, use_passport_name: bool = False) -> tuple[float, str]:
     """Score a single query string against a cell value (supports names, Arabic, IDs, phones, emails, codes)."""
     q = (query or "").strip()
     v = (cell_val or "").strip()
@@ -495,17 +502,17 @@ def _score_cell_value(query: str, cell_val: str, *, use_passport_name: bool = Fa
     if q_low == v_low:
         return 1.0, "exact"
 
-    q_pp = _norm_passport(q)
-    if len(q_pp) >= 5 and re.search(r"[A-Za-z]\d|\d[A-Za-z]", q) and _norm_passport(v) == q_pp:
+    q_pp = norm_passport(q)
+    if len(q_pp) >= 5 and re.search(r"[A-Za-z]\d|\d[A-Za-z]", q) and norm_passport(v) == q_pp:
         return 1.0, "passport"
 
     if "@" in q:
         if q_low in v_low:
             return 0.90, "email"
 
-    q_digits = _digits(q)
+    q_digits = digits_only(q)
     if len(q_digits) >= 6:
-        v_digits = _digits(v)
+        v_digits = digits_only(v)
         if len(v_digits) >= 6:
             if q_digits == v_digits:
                 return 0.99, "phone"
@@ -515,7 +522,7 @@ def _score_cell_value(query: str, cell_val: str, *, use_passport_name: bool = Fa
                 return 0.94, "phone"
 
     if q.translate(_AR_TO_EN_DIGITS).strip().isdigit() and len(q_digits) >= 3:
-        v_digits = _digits(v)
+        v_digits = digits_only(v)
         if v_digits == q_digits:
             return 1.0, "badge_no"
         if q_digits in v_digits:
@@ -547,6 +554,9 @@ def _score_cell_value(query: str, cell_val: str, *, use_passport_name: bool = Fa
         best_score, matched_by = 0.88, "contains"
 
     return best_score, matched_by
+
+
+_score_cell_value = score_cell_value
 
 
 def _display_name_col(table: Table, search_cols: list[int]) -> int:
@@ -630,7 +640,7 @@ def find_candidate(
                 val = cell_text(row[ci]).strip()
                 if not val:
                     continue
-                sc, by = _score_cell_value(q, val, use_passport_name=False)
+                sc, by = score_cell_value(q, val, use_passport_name=False)
                 if sc > best_score:
                     best_score = sc
                     best_col_name = table.headers[ci]
@@ -673,7 +683,7 @@ def match_candidate(
     configured columns, and uses date of birth (if present) to strengthen uncertain matches.
     """
     target_name = prep_name(name)
-    target_pp = _norm_passport(passport_no)
+    target_pp = norm_passport(passport_no)
     target_dob = _norm_date(dob)
     if not target_name.s and not target_pp:
         return []
@@ -715,7 +725,7 @@ def match_candidate(
             # 1. Exact passport match wins immediately (handles completely different names in the sheet)
             if len(target_pp) >= 5 and pp_cols:
                 for ci in pp_cols:
-                    if ci < len(row) and _norm_passport(cell_text(row[ci])) == target_pp:
+                    if ci < len(row) and norm_passport(cell_text(row[ci])) == target_pp:
                         score = 1.0
                         matched_by = "passport"
                         matched_col = table.headers[ci]
@@ -729,7 +739,7 @@ def match_candidate(
                     val = cell_text(row[ci]).strip()
                     if not val:
                         continue
-                    sc, by = _score_cell_value(name, val, use_passport_name=True)
+                    sc, by = score_cell_value(name, val, use_passport_name=True)
                     if sc > score:
                         score = sc
                         matched_by = by

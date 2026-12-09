@@ -7,17 +7,10 @@ from pathlib import Path
 
 from PIL import Image
 
+from ._pdf_backend import fitz
 from .imaging import IMAGE_EXTS, open_rgb, rotate_cw
 from .office import OFFICE_EXTS, OfficeError, to_pdf_cached
 from .settings import data_dir
-
-try:
-    import pymupdf as fitz
-except ImportError:
-    try:
-        import fitz  # type: ignore
-    except ImportError:
-        fitz = None
 
 TEXT_EXTS = {".txt", ".md", ".csv", ".log"}
 

@@ -1,9 +1,12 @@
 """Nationality normalization and multi-tier detection (MRZ, explicit labels, phrases, and text cues)."""
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 _BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _TATWEEL_RE = re.compile(r"\u0640+")
@@ -362,6 +365,82 @@ def _is_usable_value_line(line: str) -> bool:
     return True
 
 
+def _detect_mrz_nationality(cleaned: str, record) -> None:
+    try:
+        from .mrz import parse_mrz
+        mz = parse_mrz(cleaned)
+    except (ImportError, ValueError, RuntimeError):
+        _log.debug("MRZ parsing failed during nationality detection", exc_info=True)
+        mz = None
+    if mz:
+        nat = icao_to_nationality(mz.get("nationality_code", "")) or icao_to_nationality(mz.get("country", ""))
+        if nat:
+            record([nat], "mrz", "high")
+
+
+def _extract_value_from_line(line: str, *, allow_fallback: bool) -> list[str]:
+    found = _extract_known_from_chunk(line)
+    if not found and allow_fallback and len(line) <= 40 and not _OTHER_LABEL_RE.search(line):
+        normed = normalize_nationality(line)
+        if normed and len(normed) >= 2 and not any(ch.isdigit() for ch in normed):
+            found = [normed]
+    return found
+
+
+def _detect_label_nationality(lines: list[str], record) -> None:
+    for idx, line in enumerate(lines):
+        if _BOILERPLATE_LINE_RE.search(line) or not _LABEL_RE.search(line):
+            continue
+        rem = _strip_label_chunks(line)
+        found = _extract_value_from_line(rem, allow_fallback=True) if rem else []
+        if not found and idx + 1 < len(lines) and _is_usable_value_line(lines[idx + 1]):
+            nxt = lines[idx + 1]
+            found = _extract_known_from_chunk(nxt)
+            if not found and len(nxt) <= 40 and not any(ch.isdigit() for ch in nxt):
+                found = [normalize_nationality(nxt)]
+        if not found and idx > 0 and _is_usable_value_line(lines[idx - 1]):
+            prv = lines[idx - 1]
+            found = _extract_known_from_chunk(prv)
+            if not found and len(prv) <= 40 and not any(ch.isdigit() for ch in prv):
+                found = [normalize_nationality(prv)]
+        if found:
+            record(found, "label", "high")
+
+
+def _detect_phrase_nationality(lines: list[str], record) -> None:
+    for line in lines:
+        if _BOILERPLATE_LINE_RE.search(line) or _LANGUAGE_LINE_RE.search(line):
+            continue
+        for rx, grp in _PHRASE_PATTERNS:
+            for m in rx.finditer(line):
+                hits = _extract_known_from_chunk(m.group(grp))
+                if hits:
+                    record(hits, "phrase", "medium")
+
+
+def _detect_weak_nationality(lines: list[str], record) -> None:
+    for line in lines:
+        if _BOILERPLATE_LINE_RE.search(line) or _LANGUAGE_LINE_RE.search(line):
+            continue
+        line_hits: list[tuple[int, str]] = []
+        for m in _WEAK_DEMONYM_RE.finditer(line):
+            canon = _WEAK_DEMONYM_LOOKUP.get(m.group(1).casefold())
+            if canon:
+                line_hits.append((m.start(), canon))
+        if _LOCATION_HINT_RE.search(line) or "," in line:
+            for m in _ALL_LATIN_RE.finditer(line):
+                canon = _ALL_LATIN_LOOKUP.get(m.group(1).casefold())
+                if canon:
+                    line_hits.append((m.start(), canon))
+        for m in _ARABIC_TERM_RE.finditer(line):
+            canon = _ARABIC_TERM_LOOKUP.get(m.group(1))
+            if canon:
+                line_hits.append((m.start(), canon))
+        if line_hits:
+            line_hits.sort(key=lambda x: x[0])
+            record([c for _, c in line_hits], "text", "low")
+
+
 def detect_nationality_detailed(text: str, *, include_weak: bool = True) -> dict[str, Any]:
     """Detect nationality from document text using tiered signals.
 
@@ -387,80 +466,12 @@ def detect_nationality_detailed(text: str, *, include_weak: bool = True) -> dict
                     primary_source = source
                     primary_conf = conf
 
-    # Tier 1: Passport MRZ (lazy import to avoid circular dependency with mrz.py)
-    try:
-        from .mrz import parse_mrz
-        mz = parse_mrz(cleaned)
-    except Exception:
-        mz = None
-    if mz:
-        nat = icao_to_nationality(mz.get("nationality_code", "")) or icao_to_nationality(mz.get("country", ""))
-        if nat:
-            _record([nat], "mrz", "high")
-
-    # Tier 2: Explicit labels (same line before/after label, next line, or previous line)
+    _detect_mrz_nationality(cleaned, _record)
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    for idx, line in enumerate(lines):
-        if _BOILERPLATE_LINE_RE.search(line):
-            continue
-        if not _LABEL_RE.search(line):
-            continue
-        rem = _strip_label_chunks(line)
-        found: list[str] = []
-        if rem:
-            found = _extract_known_from_chunk(rem)
-            if not found and len(rem) <= 40 and not _OTHER_LABEL_RE.search(rem):
-                normed = normalize_nationality(rem)
-                if normed and len(normed) >= 2 and not any(ch.isdigit() for ch in normed):
-                    found = [normed]
-        if not found and idx + 1 < len(lines) and _is_usable_value_line(lines[idx + 1]):
-            nxt = lines[idx + 1]
-            found = _extract_known_from_chunk(nxt)
-            if not found and len(nxt) <= 40 and not any(ch.isdigit() for ch in nxt):
-                found = [normalize_nationality(nxt)]
-        if not found and idx > 0 and _is_usable_value_line(lines[idx - 1]):
-            prv = lines[idx - 1]
-            found = _extract_known_from_chunk(prv)
-            if not found and len(prv) <= 40 and not any(ch.isdigit() for ch in prv):
-                found = [normalize_nationality(prv)]
-        if found:
-            _record(found, "label", "high")
-
-    # Tier 3: Phrase cues ("Indian citizen", "Place of Birth: Lahore, Pakistan", etc.)
-    for line in lines:
-        if _BOILERPLATE_LINE_RE.search(line) or _LANGUAGE_LINE_RE.search(line):
-            continue
-        for rx, grp in _PHRASE_PATTERNS:
-            for m in rx.finditer(line):
-                chunk = m.group(grp)
-                hits = _extract_known_from_chunk(chunk)
-                if hits:
-                    _record(hits, "phrase", "medium")
-
-    # Tier 4: Weak text cues (skipping language lines and visa/government boilerplate headers)
+    _detect_label_nationality(lines, _record)
+    _detect_phrase_nationality(lines, _record)
     if include_weak:
-        for line in lines:
-            if _BOILERPLATE_LINE_RE.search(line) or _LANGUAGE_LINE_RE.search(line):
-                continue
-            # Unambiguous demonyms anywhere outside language/boilerplate lines
-            line_hits: list[tuple[int, str]] = []
-            for m in _WEAK_DEMONYM_RE.finditer(line):
-                canon = _WEAK_DEMONYM_LOOKUP.get(m.group(1).casefold())
-                if canon:
-                    line_hits.append((m.start(), canon))
-            # Country names only when line looks like personal/address/location info (avoids random org names)
-            if _LOCATION_HINT_RE.search(line) or "," in line:
-                for m in _ALL_LATIN_RE.finditer(line):
-                    canon = _ALL_LATIN_LOOKUP.get(m.group(1).casefold())
-                    if canon:
-                        line_hits.append((m.start(), canon))
-            for m in _ARABIC_TERM_RE.finditer(line):
-                canon = _ARABIC_TERM_LOOKUP.get(m.group(1))
-                if canon:
-                    line_hits.append((m.start(), canon))
-            if line_hits:
-                line_hits.sort(key=lambda x: x[0])
-                _record([c for _, c in line_hits], "text", "low")
+        _detect_weak_nationality(lines, _record)
 
     return {
         "nationality": primary,
@@ -577,7 +588,8 @@ def fetch_nationality_from_sheets(
             threshold=threshold,
             limit=limit,
         )
-    except Exception:
+    except (OSError, ValueError, RuntimeError):
+        _log.debug("Candidate sheet nationality lookup failed", exc_info=True)
         return {"nationality": "", "candidates": [], "source": "", "confidence": ""}
 
     cands: list[str] = []
@@ -599,6 +611,66 @@ def fetch_nationality_from_sheets(
 _SOURCE_RANK = {"mrz": 0, "label": 1, "phrase": 2, "text": 3}
 
 
+def _infer_passport_from_text(text: str) -> str:
+    try:
+        from .mrz import parse_mrz
+        mz = parse_mrz(text)
+        if mz and mz.get("number"):
+            return str(mz["number"]).strip()
+    except (ImportError, ValueError, RuntimeError):
+        _log.debug("MRZ passport extraction failed during nationality scan", exc_info=True)
+    return ""
+
+
+def _score_document_nationalities(
+    docs: list[tuple[str, str, bool]],
+    passport_no: str,
+) -> tuple[list[tuple[int, int, int, str, str, str, list[str]]], str]:
+    scored: list[tuple[int, int, int, str, str, str, list[str]]] = []
+    inferred_pp = (passport_no or "").strip()
+
+    for idx, (label, text, is_passport) in enumerate(docs):
+        if not (text or "").strip():
+            continue
+        if not inferred_pp:
+            inferred_pp = _infer_passport_from_text(text)
+        det = detect_nationality_detailed(text, include_weak=True)
+        if not det["nationality"]:
+            continue
+        src = det["source"] or "text"
+        doc_prio = 0 if is_passport else (1 if "visa" in (label or "").lower() else 2)
+        scored.append((
+            _SOURCE_RANK.get(src, 9),
+            doc_prio,
+            idx,
+            det["nationality"],
+            f"{label} ({src})" if label else src,
+            det["confidence"] or "low",
+            list(det["candidates"]),
+        ))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return scored, inferred_pp
+
+
+def _merge_scored_nationalities(
+    scored: list[tuple[int, int, int, str, str, str, list[str]]],
+) -> tuple[str, str, str, list[str]]:
+    candidates: list[str] = []
+    primary = ""
+    primary_source = ""
+    primary_conf = ""
+    for _sr, _dp, _idx, nat, src_label, conf, cands in scored:
+        if not primary:
+            primary = nat
+            primary_source = src_label
+            primary_conf = conf
+        for c in cands:
+            if c and c not in candidates:
+                candidates.append(c)
+    return primary, primary_source, primary_conf, candidates
+
+
 def detect_nationality_from_documents(
     docs: list[tuple[str, str, bool]],
     *,
@@ -617,51 +689,10 @@ def detect_nationality_from_documents(
     Returns:
         {"nationality": str, "candidates": list[str], "source": str, "confidence": str}
     """
-    scored: list[tuple[int, int, int, str, str, str, list[str]]] = []
-    inferred_pp = (passport_no or "").strip()
+    scored, inferred_pp = _score_document_nationalities(docs, passport_no)
+    primary, primary_source, primary_conf, candidates = _merge_scored_nationalities(scored)
 
-    for idx, (label, text, is_passport) in enumerate(docs):
-        if not (text or "").strip():
-            continue
-        if not inferred_pp:
-            try:
-                from .mrz import parse_mrz
-                mz = parse_mrz(text)
-                if mz and mz.get("number"):
-                    inferred_pp = str(mz["number"]).strip()
-            except Exception:
-                pass
-        det = detect_nationality_detailed(text, include_weak=True)
-        if not det["nationality"]:
-            continue
-        src = det["source"] or "text"
-        doc_prio = 0 if is_passport else (1 if "visa" in (label or "").lower() else 2)
-        scored.append((
-            _SOURCE_RANK.get(src, 9),
-            doc_prio,
-            idx,
-            det["nationality"],
-            f"{label} ({src})" if label else src,
-            det["confidence"] or "low",
-            list(det["candidates"]),
-        ))
-
-    scored.sort(key=lambda item: (item[0], item[1], item[2]))
-
-    candidates: list[str] = []
-    primary = ""
-    primary_source = ""
-    primary_conf = ""
-    for _sr, _dp, _idx, nat, src_label, conf, cands in scored:
-        if not primary:
-            primary = nat
-            primary_source = src_label
-            primary_conf = conf
-        for c in cands:
-            if c and c not in candidates:
-                candidates.append(c)
-
-    if sheet_sources and (not primary):
+    if sheet_sources and not primary:
         sheet_res = fetch_nationality_from_sheets(sheet_sources, name=name, passport_no=inferred_pp)
         if sheet_res["nationality"]:
             primary = sheet_res["nationality"]

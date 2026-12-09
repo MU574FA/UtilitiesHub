@@ -99,7 +99,7 @@ def check_tesseract(cfg: OcrConfig) -> str:
     engine = _engine(cfg)
     try:
         return str(engine.get_tesseract_version())
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise OcrUnavailable("Tesseract executable not found. Install it and/or set its path in "
                              "Settings > OCR.") from exc
 
@@ -107,7 +107,8 @@ def check_tesseract(cfg: OcrConfig) -> str:
 def installed_languages(cfg: OcrConfig) -> list[str]:
     try:
         return sorted(_engine(cfg).get_languages(config=""))
-    except Exception:
+    except (OcrUnavailable, OSError, ValueError, RuntimeError):
+        log.debug("Could not query installed Tesseract languages", exc_info=True)
         return []
 
 
@@ -232,7 +233,8 @@ def ocr_mrz(image: Image.Image, cfg: OcrConfig) -> str:
                 seen.add(ln)
                 merged.append(ln)
         return "\n".join(merged)
-    except Exception:
+    except (OcrUnavailable, OSError, ValueError, RuntimeError):
+        log.debug("MRZ OCR pass failed", exc_info=True)
         return ""
 
 
@@ -272,7 +274,8 @@ def detect_rotation(image: Image.Image, cfg: OcrConfig) -> int:
                 if (x + 90) % 360 in ready:
                     return x
         return 0
-    except Exception:
+    except (OcrUnavailable, OSError, ValueError, RuntimeError):
+        log.debug("Rotation detection failed", exc_info=True)
         return 0
 
 
@@ -297,7 +300,8 @@ def detect_skew(image: Image.Image) -> float:
         best = max(((score_at(x), x) for x in np.arange(-8, 8.01, 0.5)))[1]
         best = max(((score_at(x), x) for x in np.arange(best - 0.5, best + 0.51, 0.1)))[1]
         return round(float(best), 1) if abs(best) >= 0.5 and score_at(best) > base * 1.05 else 0.0
-    except Exception:
+    except (OSError, ValueError, RuntimeError, TypeError):
+        log.debug("Skew detection failed", exc_info=True)
         return 0.0
 
 
@@ -307,5 +311,5 @@ def make_searchable_pdf(image: Image.Image, cfg: OcrConfig) -> bytes:
     try:
         return engine.image_to_pdf_or_hocr(preprocess(image).convert("RGB"), lang=cfg.languages or "eng",
                                            extension="pdf")
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise OcrUnavailable(f"Tesseract failed: {exc}") from exc

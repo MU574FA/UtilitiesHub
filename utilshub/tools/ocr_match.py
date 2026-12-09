@@ -117,11 +117,8 @@ class OcrMatch(Tool):
         self.add_paths(paths)
 
     def pick_files(self) -> None:
-        exts = " ".join(f"*{e}" for e in supported_extensions())
-        paths = filedialog.askopenfilenames(title="Add files", initialdir=self.input_dir(),
-                                            filetypes=[("Documents & images", exts), ("All", "*.*")])
-        if paths:
-            self.add_paths(list(paths))
+        self.pick_files_into(supported_extensions(), self.add_paths, title="Add files",
+                             type_label="Documents & images", file_dialog=filedialog)
 
     def add_paths(self, paths: list[str]) -> None:
         supported = set(supported_extensions())

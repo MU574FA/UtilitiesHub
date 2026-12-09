@@ -24,7 +24,7 @@ from ..core.sheets import write_xlsx
 from ..core.system import open_path, reveal
 from ..core.textutil import human_size, parse_ext_list
 from ..ui.viewer import PageViewer
-from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, error, info, style_text
+from ..ui.widgets import DataTable, FolderEntry, Tooltip, confirm, error, info, safe_after_cancel, style_text
 from .base import Command, Tool
 
 MODES = [("manual", "Manual"), ("assisted", "Assisted"), ("auto", "Auto")]
@@ -96,13 +96,19 @@ class DuplicateFinder(Tool):
         paned.add(right, weight=4)
         self.vars: dict[str, tk.Variable] = {}
 
-        def var(key, kind=tk.StringVar):
-            v = kind(value=self.get(key))
-            v.trace_add("write", lambda *_a, k=key, vv=v: self._store(k, vv))
-            self.vars[key] = v
-            return v
+        self._build_sources_pane(left)
+        self._build_options_form(right)
+        self._build_actions_bar(right)
+        self._build_results_panes(right)
+        self._show_sources()
 
-        # --- sources
+    def _track_var(self, key: str, kind=tk.StringVar) -> tk.Variable:
+        v = kind(value=self.get(key))
+        v.trace_add("write", lambda *_a, k=key, vv=v: self._store(k, vv))
+        self.vars[key] = v
+        return v
+
+    def _build_sources_pane(self, left: ttk.Frame) -> None:
         ttk.Label(left, text="Search in", style="H3.TLabel").pack(anchor="w")
         box = ttk.Frame(left)
         box.pack(fill="both", expand=True, pady=(3, 4))
@@ -128,20 +134,20 @@ class DuplicateFinder(Tool):
                                  text="Add folders or files above.")
         self.src_lbl.pack(anchor="w", pady=(3, 0))
         for text, key in (("Sub-folders", "recursive"), ("Scan on drop", "scan_on_drop")):
-            ttk.Checkbutton(left, text=text, variable=var(key, tk.BooleanVar)).pack(anchor="w")
+            ttk.Checkbutton(left, text=text, variable=self._track_var(key, tk.BooleanVar)).pack(anchor="w")
         row = ttk.Frame(left)
         row.pack(fill="x", pady=2)
         ttk.Label(row, text="Exts").pack(side="left")
-        ttk.Entry(row, width=12, textvariable=var("extensions")).pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Entry(row, width=12, textvariable=self._track_var("extensions")).pack(side="left", padx=4, fill="x", expand=True)
 
-        # --- form
+    def _build_options_form(self, right: ttk.Frame) -> None:
         form = ttk.Frame(right)
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
         r1 = ttk.Frame(form)
         r1.grid(row=0, column=0, columnspan=2, sticky="ew", pady=2)
         ttk.Label(r1, text="Mode").pack(side="left")
-        mv = var("mode")
+        mv = self._track_var("mode")
         for value, label in MODES:
             rb = ttk.Radiobutton(r1, text=label, value=value, variable=mv)
             rb.pack(side="left", padx=(6, 0))
@@ -155,29 +161,29 @@ class DuplicateFinder(Tool):
         r2 = ttk.Frame(form)
         r2.grid(row=1, column=0, columnspan=2, sticky="ew", pady=2)
         ttk.Label(r2, text="Show ≥").pack(side="left")
-        ttk.Spinbox(r2, from_=30, to=100, width=4, textvariable=var("review", tk.IntVar)).pack(side="left", padx=2)
+        ttk.Spinbox(r2, from_=30, to=100, width=4, textvariable=self._track_var("review", tk.IntVar)).pack(side="left", padx=2)
         ttk.Label(r2, text="%  Confident ≥").pack(side="left")
-        ttk.Spinbox(r2, from_=50, to=100, width=4, textvariable=var("auto", tk.IntVar)).pack(side="left", padx=2)
+        ttk.Spinbox(r2, from_=50, to=100, width=4, textvariable=self._track_var("auto", tk.IntVar)).pack(side="left", padx=2)
         ttk.Label(r2, text="%   Compare:").pack(side="left")
         for text, key, tip_c in (("Text", "use_text", "Compare document text"),
                                   ("Images", "use_images", "Compare pictures & scans"),
                                   ("Strict", "strict", "Require strict match"),
                                   ("Rotated", "rotation", "Also check turned scans"),
                                   ("OCR", "ocr", "OCR scans (slower)")):
-            cb_c = ttk.Checkbutton(r2, text=text, variable=var(key, tk.BooleanVar))
+            cb_c = ttk.Checkbutton(r2, text=text, variable=self._track_var(key, tk.BooleanVar))
             cb_c.pack(side="left", padx=(4, 0))
             Tooltip(cb_c, tip_c)
 
         for i, (label, key, tipx) in enumerate((("Protect", "protect", "Files here are always kept, never removed."),
                                                 ("Move to", "dest", "Empty = '_duplicates' next to the first source."))):
             ttk.Label(form, text=label).grid(row=2 + i, column=0, sticky="w", pady=2, padx=(0, 6))
-            v = var(key)
+            v = self._track_var(key)
             fe = FolderEntry(form, v, "dir", width=30, open_button=True)
             fe.grid(row=2 + i, column=1, sticky="ew", pady=2)
             self.sync_var(key, v)
             Tooltip(fe, tipx)
 
-        # --- actions
+    def _build_actions_bar(self, right: ttk.Frame) -> None:
         act = ttk.Frame(right)
         act.pack(fill="x", pady=(4, 4))
         ttk.Button(act, text="🔍 Scan", style="Accent.TButton", command=self.run_scan).pack(side="left")
@@ -193,7 +199,7 @@ class DuplicateFinder(Tool):
         self.summary = ttk.Label(right, style="Muted.TLabel")
         self.summary.pack(anchor="w")
 
-        # --- results + preview
+    def _build_results_panes(self, right: ttk.Frame) -> None:
         self.vpane = ttk.PanedWindow(right, orient="vertical")
         self.vpane.pack(fill="both", expand=True, pady=(3, 0))
         top = ttk.Frame(self.vpane)
@@ -206,11 +212,11 @@ class DuplicateFinder(Tool):
         self.table.tag_colors(keep="ok", maybe="warn", off="muted")
         m = self.table.menu
         m.add_separator()
-        m.add_command(label="Tick / untick", command=lambda: [self.toggle_row(i) for i in self.table.selection()])
+        m.add_command(label="Tick / untick", command=lambda: self.each_selected(self.table, self.toggle_row))
         m.add_command(label="Keep this one instead", command=self.keep_selected)
         m.add_command(label="Open file", command=lambda: self._each_selected(lambda g, mem, k: open_path(mem.path)))
         m.add_command(label="Show in folder", command=lambda: self._each_selected(lambda g, mem, k: reveal(mem.path)))
-        self.table.tree.bind("<space>", lambda e: ([self.toggle_row(i) for i in self.table.selection()], "break")[1])
+        self.table.tree.bind("<space>", lambda e: (self.each_selected(self.table, self.toggle_row), "break")[1])
 
         self.preview_box = ttk.Frame(self.vpane)
         both = ttk.PanedWindow(self.preview_box, orient="horizontal")
@@ -226,10 +232,9 @@ class DuplicateFinder(Tool):
             both.add(col, weight=1)
             self.viewers.append(viewer)
             self.viewer_labels.append(lbl)
-        pv = var("preview", tk.BooleanVar)
+        pv = self._track_var("preview", tk.BooleanVar)
         ttk.Checkbutton(right, text="Show the two files side by side", variable=pv, command=self._apply_preview_setting).pack(anchor="w")
         self._apply_preview_setting()
-        self._show_sources()
 
     def _store(self, key: str, v: tk.Variable) -> None:
         try:
@@ -275,9 +280,7 @@ class DuplicateFinder(Tool):
             self._add_sources([path])
 
     def add_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Files to compare", initialdir=self.input_dir())
-        if paths:
-            self._add_sources(list(paths))
+        self.pick_files_into((), self._add_sources, title="Files to compare", file_dialog=filedialog)
 
     def remove_sources(self) -> None:
         cur = list(self.get("sources") or [])
@@ -429,17 +432,13 @@ class DuplicateFinder(Tool):
                 return
 
     def _each_selected(self, fn) -> None:
-        for iid in self.table.selection():
-            if iid in self.rows:
-                g, m, k = self.rows[iid]
-                fn(g, m, k)
+        self.each_selected(self.table, lambda iid: iid in self.rows and fn(*self.rows[iid]))
 
     # ------------------------------------------------------------------ side-by-side preview
     def _selected(self, iids: list[str]) -> None:
         if not self.get("preview") or not iids or iids[0] not in self.rows:
             return
-        if self._preview_after:
-            self.app.root.after_cancel(self._preview_after)
+        safe_after_cancel(self.app.root, self._preview_after)
         self._preview_after = self.app.root.after(180, lambda: self._show_preview(iids[0]))
 
     def _show_preview(self, iid: str) -> None:

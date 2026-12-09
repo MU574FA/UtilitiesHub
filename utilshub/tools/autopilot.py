@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 import tkinter as tk
 from pathlib import Path
@@ -16,10 +17,10 @@ from ..core.schema import Opt
 from ..core.settings import data_dir
 from ..core.triggers import Trigger, TriggerRunner, TriggerStore, parse_extensions
 from ..core.workflow import RunEnv, WorkflowStore, run_workflow
-from ..ui.widgets import FolderEntry, confirm, info, modal
+from ..ui.widgets import FolderEntry, confirm, info, modal, safe_after_cancel
 from .base import Command, Tool
 
-_log = __import__("logging").getLogger(__name__)
+_log = logging.getLogger(__name__)
 
 
 class AutopilotTool(Tool):
@@ -124,11 +125,7 @@ class AutopilotTool(Tool):
                                                          self.last.get(t.id, "")))
         if sel and self.triggers.get(sel):
             self.tree.selection_set(sel)
-        if self._after is not None:
-            try:
-                self.frame.after_cancel(self._after)
-            except Exception:
-                _log.debug("ignored error", exc_info=True)
+        safe_after_cancel(self.frame, self._after)
         self._after = self.frame.after(3000, self._tick)
 
     def _tick(self) -> None:
@@ -138,10 +135,7 @@ class AutopilotTool(Tool):
 
     def on_hide(self) -> None:
         if self._after is not None and self.frame is not None:
-            try:
-                self.frame.after_cancel(self._after)
-            except Exception:
-                _log.debug("ignored error", exc_info=True)
+            safe_after_cancel(self.frame, self._after)
             self._after = None
 
     def _toggle(self, tool, running: bool) -> None:

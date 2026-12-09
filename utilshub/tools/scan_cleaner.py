@@ -127,12 +127,17 @@ class ScanCleaner(Tool):
         self.vars: dict[str, tk.Variable] = {}
         self.combos: dict[str, tuple[tk.StringVar, list]] = {}
 
-        def var(key, kind=tk.StringVar):
-            v = kind(value=self.get(key))
-            v.trace_add("write", lambda *_a, k=key, vv=v: self._store(k, vv))
-            self.vars[key] = v
-            return v
+        self._build_options_form(parent)
+        self._build_actions_bar(parent)
+        self._build_table(parent)
 
+    def _track_var(self, key: str, kind=tk.StringVar) -> tk.Variable:
+        v = kind(value=self.get(key))
+        v.trace_add("write", lambda *_a, k=key, vv=v: self._store(k, vv))
+        self.vars[key] = v
+        return v
+
+    def _build_options_form(self, parent: ttk.Frame) -> None:
         form = ttk.Frame(parent)
         form.pack(fill="x")
         r = ttk.Frame(form)
@@ -146,7 +151,7 @@ class ScanCleaner(Tool):
         r.pack(fill="x", pady=2)
         for text, key in (("Turn upright", "rotate"), ("Straighten", "deskew"), ("Leave out blank pages", "drop_blank"),
                           ("Sharpen", "sharpen")):
-            ttk.Checkbutton(r, text=text, variable=var(key, tk.BooleanVar)).pack(side="left", padx=(0, 8))
+            ttk.Checkbutton(r, text=text, variable=self._track_var(key, tk.BooleanVar)).pack(side="left", padx=(0, 8))
         r = ttk.Frame(form)
         r.pack(fill="x", pady=2)
         ttk.Label(r, text="Borders").pack(side="left")
@@ -160,12 +165,13 @@ class ScanCleaner(Tool):
         r.columnconfigure(3, weight=1)
         ttk.Label(r, text="Save").pack(side="left")
         self._combo(r, "output", [("beside", "Next to the original"), ("folder", "In this folder")], 18).pack(side="left", padx=4)
-        folder_var = var("folder")
+        folder_var = self._track_var("folder")
         FolderEntry(r, folder_var, "dir", width=26, open_button=True).pack(side="left", fill="x", expand=True, padx=4)
         self.sync_var("folder", folder_var)
         ttk.Label(r, text="name +").pack(side="left")
-        ttk.Entry(r, width=8, textvariable=var("suffix")).pack(side="left", padx=4)
+        ttk.Entry(r, width=8, textvariable=self._track_var("suffix")).pack(side="left", padx=4)
 
+    def _build_actions_bar(self, parent: ttk.Frame) -> None:
         act = ttk.Frame(parent)
         act.pack(fill="x", pady=(4, 4))
         ttk.Button(act, text="Add files…", command=self.add_files).pack(side="left")
@@ -181,6 +187,7 @@ class ScanCleaner(Tool):
         self.summary = ttk.Label(parent, style="Muted.TLabel", text="Add scans: images or PDFs.")
         self.summary.pack(anchor="w")
 
+    def _build_table(self, parent: ttk.Frame) -> None:
         self.table = DataTable(parent, [("file", "File", 190), ("pages", "Pages", 48, "e"), ("size", "Size", 65, "e"),
                                         ("found", "What was found", 190), ("status", "Status", 150),
                                         ("folder", "Folder", 180)],
@@ -271,9 +278,7 @@ class ScanCleaner(Tool):
         return sel or list(self._rows.values())
 
     def _each(self, fn) -> None:
-        for iid in self.table.selection():
-            if iid in self._rows:
-                fn(self._rows[iid])
+        self.each_selected(self.table, lambda iid: iid in self._rows and fn(self._rows[iid]))
 
     def _values(self, e: FileEntry) -> dict:
         p = Path(e.path)
@@ -302,11 +307,8 @@ class ScanCleaner(Tool):
 
     # ------------------------------------------------------------------ adding files
     def add_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Scans to clean", initialdir=self.input_dir(),
-                                            filetypes=[("Scans", " ".join("*" + e for e in FILE_EXTS)),
-                                                       ("All files", "*.*")])
-        if paths:
-            self.accept_files(list(paths))
+        self.pick_files_into(FILE_EXTS, self.accept_files, title="Scans to clean", type_label="Scans",
+                             file_dialog=filedialog)
 
     def add_folder(self) -> None:
         path = filedialog.askdirectory(title="Folder with scans", initialdir=self.input_dir())

@@ -12,9 +12,12 @@ import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import ttk
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from ..core.schema import Opt, Page
+
+if TYPE_CHECKING:
+    from ..core.candidate_lookup import SheetSource
 
 
 def _existing_dir(raw: str | None) -> str | None:
@@ -55,6 +58,10 @@ class Tool:
     input_path_key: str = ""
     output_path_key: str = ""
     settings_group: str = "Documents & files"
+    sheet_prefix: str | None = None
+    sheet_col_key: str = "info_name_column"
+    sheet_label: str = ""
+    sheet_fallbacks: tuple[tuple[str, str, str], ...] = ()
 
     def __init__(self, app) -> None:
         self.app = app
@@ -216,6 +223,82 @@ class Tool:
 
     def output_dir(self) -> str | None:
         return _existing_dir(self.get(self.output_path_key)) if self.output_path_key else None
+
+    def candidate_sheet_sources(
+        self,
+        *,
+        prefix: str | None = None,
+        col_key: str | None = None,
+        own_label: str | None = None,
+        fallback_chain: Sequence[tuple[str, str, str]] | None = None,
+    ) -> list[SheetSource]:
+        """Return configured/fallback candidate `SheetSource`s for this tool."""
+        from ..core.candidate_lookup import resolve_tool_sheet_sources
+
+        tool_prefix = prefix if prefix is not None else (self.sheet_prefix or self.id)
+        resolved_col_key = col_key if col_key is not None else self.sheet_col_key
+        resolved_label = own_label if own_label is not None else (self.sheet_label or f"{self.title} sheet")
+        chain = fallback_chain if fallback_chain is not None else self.sheet_fallbacks
+        return resolve_tool_sheet_sources(
+            self.settings,
+            tool_prefix,
+            col_key=resolved_col_key,
+            own_label=resolved_label,
+            fallback_chain=chain,
+        )
+
+    def candidate_sheet_config(self) -> tuple[str, str, str, int]:
+        """Return primary (path, tab, name_column, header_row), or ('', '', '', 1) if none."""
+        sources = self.candidate_sheet_sources()
+        if sources:
+            s = sources[0]
+            return (
+                s.path,
+                "*" if s.all_sheets else ", ".join(s.sheets),
+                ", ".join(s.columns),
+                s.header_row,
+            )
+        return ("", "", "", 1)
+
+    def pick_files_into(
+        self,
+        extensions: Sequence[str] | str,
+        target_fn: Callable[[list[str]], None],
+        title: str = "Add files",
+        *,
+        type_label: str = "Files",
+        file_dialog=None,
+    ) -> list[str]:
+        """Open a multi-file dialog filtered by `extensions` and pass chosen paths to `target_fn`."""
+        if file_dialog is None:
+            from tkinter import filedialog as file_dialog
+        if isinstance(extensions, str):
+            pattern = extensions.strip()
+            if pattern and "*" not in pattern:
+                parts = [p.strip() for p in re.split(r"[\s,;]+", pattern) if p.strip()]
+                pattern = " ".join(f"*{p if p.startswith('.') else '.' + p}" for p in parts)
+        else:
+            parts = [str(e).strip() for e in extensions if str(e).strip()]
+            pattern = " ".join(f"*{p if p.startswith('.') else '.' + p}" for p in parts)
+        filetypes = [(type_label, pattern), ("All files", "*.*")] if pattern else [("All files", "*.*")]
+        paths = file_dialog.askopenfilenames(
+            title=title,
+            initialdir=self.input_dir(),
+            filetypes=filetypes,
+        )
+        chosen = list(paths) if paths else []
+        if chosen:
+            target_fn(chosen)
+        return chosen
+
+    @staticmethod
+    def each_selected(tree, fn: Callable[[str], None], limit: int = 0) -> None:
+        """Invoke `fn(iid)` for each selected row in `tree` (or `DataTable`)."""
+        sel = tree.selection()
+        if limit > 0:
+            sel = sel[:limit]
+        for iid in sel:
+            fn(iid)
 
     def sync_var(self, key: str, var: tk.Variable) -> None:
         """Keep a tool widget variable in sync when `<id>.<key>` changes in Settings."""

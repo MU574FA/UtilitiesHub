@@ -12,7 +12,7 @@ from tkinter import filedialog, ttk
 from ..core.autocomplete import (Autocomplete, format_keywords, format_shortcuts, parse_keywords, parse_shortcuts,
                                  validate_shortcut)
 from .autocomplete import attach
-from .widgets import Tooltip, confirm, error, info, style_text
+from .widgets import Tooltip, confirm, error, info, safe_after_cancel, style_text
 
 ON, OFF = "✔", "—"
 
@@ -139,18 +139,26 @@ class AutocompletePanel(ttk.Frame):
     def _build_editor(self, body: ttk.Frame) -> None:
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew")
+        self._build_editor_header(right)
+        self._build_keywords_section(right)
+        self._build_shortcuts_section(right)
+        self._build_try_section(right)
+
+    def _build_editor_header(self, right: ttk.Frame) -> None:
         self.title = ttk.Label(right, style="H3.TLabel")
         self.title.pack(anchor="w")
         self.desc = ttk.Label(right, style="Muted.TLabel", wraplength=420, justify="left")
         self.desc.pack(anchor="w", pady=(0, 4))
         self.on_var, self.learn_var = tk.BooleanVar(), tk.BooleanVar()
         ttk.Checkbutton(right, text="Autocomplete for this box", variable=self.on_var, command=self._toggle_on).pack(anchor="w")
-        self.learn_cb = ttk.Checkbutton(right, text="Remember what I type here and offer it again", variable=self.learn_var,
-                                        command=self._toggle_learn)
+        self.learn_cb = ttk.Checkbutton(
+            right, text="Remember what I type here and offer it again", variable=self.learn_var, command=self._toggle_learn,
+        )
         self.learn_cb.pack(anchor="w")
         self.learn_note = ttk.Label(right, style="Muted.TLabel", wraplength=420, justify="left")
         self.learn_note.pack(anchor="w")
 
+    def _build_keywords_section(self, right: ttk.Frame) -> None:
         ttk.Label(right, text="Keywords  (one per line)", style="H3.TLabel").pack(anchor="w", pady=(10, 0))
         self.linked = ttk.Label(right, style="Muted.TLabel", wraplength=420, justify="left")
         self.linked.pack(anchor="w")
@@ -164,10 +172,14 @@ class AutocompletePanel(ttk.Frame):
         ttk.Button(kb, text="Import…", style="Tiny.TButton", command=self._import_keywords).pack(side="left")
         ttk.Button(kb, text="Sort A→Z", style="Tiny.TButton", command=self._sort_keywords).pack(side="left", padx=4)
 
+    def _build_shortcuts_section(self, right: ttk.Frame) -> None:
         ttk.Label(right, text="Shortcuts", style="H3.TLabel").pack(anchor="w", pady=(10, 0))
-        ttk.Label(right, text="Type the shortcut, then Space or Tab: it becomes the text. A shortcut that starts with a symbol "
-                              "(@g, ;t) works in the middle of a word. In the text use {today} {time} {cursor}.",
-                  style="Muted.TLabel", wraplength=420, justify="left").pack(anchor="w")
+        ttk.Label(
+            right,
+            text="Type the shortcut, then Space or Tab: it becomes the text. A shortcut that starts with a symbol "
+                 "(@g, ;t) works in the middle of a word. In the text use {today} {time} {cursor}.",
+            style="Muted.TLabel", wraplength=420, justify="left",
+        ).pack(anchor="w")
         self.sc = ttk.Treeview(right, columns=("abbr", "text"), show="headings", selectmode="browse", height=5)
         self.sc.heading("abbr", text="Shortcut")
         self.sc.heading("text", text="Becomes")
@@ -192,6 +204,7 @@ class AutocompletePanel(ttk.Frame):
         ttk.Button(sb, text="Import…", style="Tiny.TButton", command=self._sc_import).pack(side="left")
         ttk.Button(sb, text="Export…", style="Tiny.TButton", command=self._sc_export).pack(side="left", padx=4)
 
+    def _build_try_section(self, right: ttk.Frame) -> None:
         ttk.Label(right, text="Try it", style="H3.TLabel").pack(anchor="w", pady=(10, 0))
         self.try_var = tk.StringVar()
         self.try_entry = ttk.Entry(right, textvariable=self.try_var)
@@ -268,15 +281,12 @@ class AutocompletePanel(ttk.Frame):
         except tk.TclError:
             pass
         if self._kw_job is not None:
-            self.after_cancel(self._kw_job)
+            safe_after_cancel(self, self._kw_job)
         self._kw_job = self.after(600, self._flush_keywords)
 
     def _flush_keywords(self) -> None:
         if self._kw_job is not None:
-            try:
-                self.after_cancel(self._kw_job)
-            except Exception:
-                pass
+            safe_after_cancel(self, self._kw_job)
             self._kw_job = None
         if self._loading or not self.current:
             return

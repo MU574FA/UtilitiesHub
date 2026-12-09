@@ -15,6 +15,7 @@ The dialog does not know DocPacker.  It talks to a `host` that offers:
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 import tkinter as tk
 from dataclasses import dataclass
@@ -25,7 +26,9 @@ from ..core import whatsapp as wa
 from ..core.system import open_path
 from .autocomplete import attach as autocomplete
 from .viewer import PageViewer
-from .widgets import DataTable, ask_text, copy_to_clipboard, error, info as info_box
+from .widgets import DataTable, ask_text, copy_to_clipboard, error, info as info_box, safe_after_cancel
+
+_log = logging.getLogger(__name__)
 
 AUTO = "(recognise automatically)"
 KIND_LABEL = {"sticker": "sticker", "voice": "voice note", "audio": "audio", "video": "video", "contact": "contact card",
@@ -83,12 +86,21 @@ class WhatsAppImport:
         try:
             top.configure(background=p["bg"])
             top.app = self.app
-        except Exception:
+        except tk.TclError:
             pass
         top.protocol("WM_DELETE_WINDOW", self.close)
         body = ttk.Frame(top, padding=10)
         body.pack(fill="both", expand=True)
 
+        self._build_top_bar(body)
+
+        paned = ttk.PanedWindow(body, orient="horizontal")
+        paned.pack(fill="both", expand=True, pady=8)
+        self._build_files_pane(paned)
+        self._build_chat_pane(paned)
+        self._build_bottom_bar(body)
+
+    def _build_top_bar(self, body: ttk.Frame) -> None:
         # ---- row 1: chat, person, date order, noise
         r1 = ttk.Frame(body)
         r1.pack(fill="x")
@@ -105,31 +117,35 @@ class WhatsAppImport:
         self.person_box.bind("<<ComboboxSelected>>", lambda e: self._person_picked())
         ttk.Label(r1, text="Dates").pack(side="left")
         self.order_var = tk.StringVar(value="Auto")
-        order = ttk.Combobox(r1, textvariable=self.order_var, state="readonly", width=18,
-                             values=["Auto", "Day / month", "Month / day"])
+        order = ttk.Combobox(
+            r1, textvariable=self.order_var, state="readonly", width=18,
+            values=["Auto", "Day / month", "Month / day"],
+        )
         order.pack(side="left", padx=(4, 10))
         order.bind("<<ComboboxSelected>>", lambda e: self._order_picked())
         self.show_all = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r1, text="Show stickers, voice notes, videos…", variable=self.show_all,
-                        command=self.refresh_list).pack(side="left")
+        ttk.Checkbutton(
+            r1, text="Show stickers, voice notes, videos…", variable=self.show_all, command=self.refresh_list,
+        ).pack(side="left")
 
         # ---- row 2: the person
         r2 = ttk.Frame(body)
         r2.pack(fill="x", pady=(6, 0))
         self.person_info_var = tk.StringVar()
         ttk.Label(r2, textvariable=self.person_info_var, style="Muted.TLabel").pack(side="left")
-        ttk.Button(r2, text="Fill name & phone in DocPacker", style="Tiny.TButton",
-                   command=self.fill_person).pack(side="left", padx=10)
+        ttk.Button(
+            r2, text="Fill name & phone in DocPacker", style="Tiny.TButton", command=self.fill_person,
+        ).pack(side="left", padx=10)
         self.order_note_var = tk.StringVar()
         ttk.Label(r2, textvariable=self.order_note_var, style="Muted.TLabel").pack(side="right")
 
-        # ---- main: files | preview + chat
-        paned = ttk.PanedWindow(body, orient="horizontal")
-        paned.pack(fill="both", expand=True, pady=8)
+    def _build_files_pane(self, paned: ttk.PanedWindow) -> None:
         left = ttk.Frame(paned)
         paned.add(left, weight=3)
-        cols = [("use", "Use", 42, "center"), ("file", "File", 200), ("as", "Use as", 150), ("sug", "Suggested", 110),
-                ("from", "From", 120), ("when", "Date", 110), ("note", "Note", 120)]
+        cols = [
+            ("use", "Use", 42, "center"), ("file", "File", 200), ("as", "Use as", 150), ("sug", "Suggested", 110),
+            ("from", "From", 120), ("when", "Date", 110), ("note", "Note", 120),
+        ]
         self.table = DataTable(left, cols, height=12, on_select=self._selected, on_double=self._open_external)
         self.table.tag_colors(added="ok", dup="muted", noise="muted")
         self.table.pack(fill="both", expand=True)
@@ -140,22 +156,30 @@ class WhatsAppImport:
         ctl.pack(fill="x", pady=(6, 0))
         ttk.Label(ctl, text="Use selected as").pack(side="left")
         self.type_var = tk.StringVar(value=AUTO)
-        self.type_box = ttk.Combobox(ctl, textvariable=self.type_var, state="readonly", width=24,
-                                     values=[AUTO] + [t.name for t in self.types])
+        self.type_box = ttk.Combobox(
+            ctl, textvariable=self.type_var, state="readonly", width=24,
+            values=[AUTO] + [t.name for t in self.types],
+        )
         self.type_box.pack(side="left", padx=6)
         self.type_box.bind("<<ComboboxSelected>>", lambda e: self._type_picked())
         self.several_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(ctl, text="Several documents in this file", variable=self.several_var,
-                        command=self._several_toggled).pack(side="left", padx=8)
+        ttk.Checkbutton(
+            ctl, text="Several documents in this file", variable=self.several_var, command=self._several_toggled,
+        ).pack(side="left", padx=8)
+
         ctl2 = ttk.Frame(left)
         ctl2.pack(fill="x", pady=(4, 0))
         ttk.Button(ctl2, text="Mark all documents", style="Tiny.TButton", command=self.mark_all).pack(side="left")
         ttk.Button(ctl2, text="Unmark all", style="Tiny.TButton", command=self.unmark_all).pack(side="left", padx=4)
         ttk.Button(ctl2, text="💡 Use suggestions", style="Tiny.TButton", command=self.use_suggestions).pack(side="left")
-        ttk.Button(ctl2, text="🔗 Merge selected into one file", style="Tiny.TButton",
-                   command=self.merge_selected).pack(side="left", padx=4)
-        ttk.Label(ctl2, text="Click ☐ (or Space) to mark. Ctrl/Shift+click to select several, then merge.", style="Muted.TLabel").pack(side="left", padx=8)
+        ttk.Button(
+            ctl2, text="🔗 Merge selected into one file", style="Tiny.TButton", command=self.merge_selected,
+        ).pack(side="left", padx=4)
+        ttk.Label(
+            ctl2, text="Click ☐ (or Space) to mark. Ctrl/Shift+click to select several, then merge.", style="Muted.TLabel",
+        ).pack(side="left", padx=8)
 
+    def _build_chat_pane(self, paned: ttk.PanedWindow) -> None:
         right = ttk.Frame(paned)
         paned.add(right, weight=4)
         self.tabs = ttk.Notebook(right)
@@ -177,14 +201,18 @@ class WhatsAppImport:
 
         self._build_chat(chat)
 
+    def _build_bottom_bar(self, body: ttk.Frame) -> None:
         bot = ttk.Frame(body)
         bot.pack(fill="x")
         self.status_var = tk.StringVar()
         ttk.Label(bot, textvariable=self.status_var, style="Muted.TLabel").pack(side="left")
         ttk.Button(bot, text="Close", command=self.close).pack(side="right")
-        ttk.Button(bot, text="Add only the selected file", command=lambda: self.add_to_docpacker(True)).pack(side="right", padx=6)
-        ttk.Button(bot, text="Add marked files to DocPacker", style="Accent.TButton",
-                   command=lambda: self.add_to_docpacker(False)).pack(side="right")
+        ttk.Button(
+            bot, text="Add only the selected file", command=lambda: self.add_to_docpacker(True),
+        ).pack(side="right", padx=6)
+        ttk.Button(
+            bot, text="Add marked files to DocPacker", style="Accent.TButton", command=lambda: self.add_to_docpacker(False),
+        ).pack(side="right")
 
     def _build_chat(self, frame: ttk.Frame) -> None:
         bar = ttk.Frame(frame)
@@ -239,7 +267,7 @@ class WhatsAppImport:
             small.configure(size=max(7, int(base.cget("size")) - 1))
             self._fonts = (base, bold, small)                       # keep a reference or Tk drops them
             f_head, f_small = bold, small
-        except Exception:
+        except (tk.TclError, AttributeError):
             f_head = f_small = None
         kw = (lambda f: {"font": f} if f is not None else {})
         t.tag_configure("them", background=them, foreground=fg, lmargin1=10, lmargin2=10, rmargin=150)
@@ -312,7 +340,8 @@ class WhatsAppImport:
             if it.importable:
                 try:
                     it.suggest = wa.suggest_type(self.types, f, thr)
-                except Exception:
+                except (ValueError, RuntimeError, TypeError):
+                    _log.debug("Could not suggest type for %s", f.name, exc_info=True)
                     it.suggest = ""
             self.items[it.iid] = it
 
@@ -642,29 +671,33 @@ class WhatsAppImport:
             if m.when and m.when.date() != last_day:
                 last_day = m.when.date()
                 t.insert("end", f"{last_day.strftime('%A, %d %B %Y')}\n", ("day",))
-            start = t.index("end-1c")
-            if m.system:
-                t.insert("end", m.text.strip() + "\n", ("sys",))
-            else:
-                side = "me" if (person and m.sender != person) else "them"
-                t.insert("end", m.sender, (side, "head", self._who_tag(m.sender)))
-                t.insert("end", "   " + (m.when.strftime("%H:%M") if m.when else "") + "\n", (side, "time"))
-                for name in m.files:
-                    k += 1
-                    tag = f"fx{k}"
-                    self._chip_files[tag] = (pkg.index, name)
-                    t.insert("end", f"📎 {name}", (side, "chip", tag))
-                    t.insert("end", "\n", (side,))
-                body = self._message_text(m)
-                if m.omitted and not m.files:
-                    t.insert("end", "🚫 media not included in the export\n", (side, "muted"))
-                elif body:
-                    t.insert("end", body + "\n", (side,))
-            t.tag_add(f"m{m.n}", start, "end-1c")
-            t.insert("end", "\n")
+            k = self._render_message(t, pkg.index, m, person, k)
         t.configure(state="disabled")
         if self.q_var.get().strip():
             self._search_now()
+
+    def _render_message(self, t: tk.Text, pkg_index: int, m: wa.Message, person: str, chip_counter: int) -> int:
+        start = t.index("end-1c")
+        if m.system:
+            t.insert("end", m.text.strip() + "\n", ("sys",))
+        else:
+            side = "me" if (person and m.sender != person) else "them"
+            t.insert("end", m.sender, (side, "head", self._who_tag(m.sender)))
+            t.insert("end", "   " + (m.when.strftime("%H:%M") if m.when else "") + "\n", (side, "time"))
+            for name in m.files:
+                chip_counter += 1
+                tag = f"fx{chip_counter}"
+                self._chip_files[tag] = (pkg_index, name)
+                t.insert("end", f"📎 {name}", (side, "chip", tag))
+                t.insert("end", "\n", (side,))
+            body = self._message_text(m)
+            if m.omitted and not m.files:
+                t.insert("end", "🚫 media not included in the export\n", (side, "muted"))
+            elif body:
+                t.insert("end", body + "\n", (side,))
+        t.tag_add(f"m{m.n}", start, "end-1c")
+        t.insert("end", "\n")
+        return chip_counter
 
     def _msg_at(self, x: int, y: int) -> int | None:
         for tag in self.chat.tag_names(self.chat.index(f"@{x},{y}")):
@@ -688,7 +721,7 @@ class WhatsAppImport:
         self.table.tree.selection_set(it.iid)
         try:
             self.table.tree.see(it.iid)
-        except Exception:
+        except tk.TclError:
             pass
         self.sel = [it.iid]
         self._preview(it)
@@ -710,7 +743,7 @@ class WhatsAppImport:
     # ---- search
     def _search_soon(self) -> None:
         if self._search_job is not None:
-            self.top.after_cancel(self._search_job)
+            safe_after_cancel(self.top, self._search_job)
         self._search_job = self.top.after(250, self._search_now)
 
     def _search_now(self) -> None:
@@ -865,7 +898,7 @@ class WhatsAppImport:
         self.host.wa_closed(keep)
         try:
             self.top.destroy()
-        except Exception:
+        except tk.TclError:
             pass
 
     def lift(self) -> None:
@@ -873,5 +906,5 @@ class WhatsAppImport:
             self.top.deiconify()
             self.top.lift()
             self.top.focus_force()
-        except Exception:
+        except tk.TclError:
             pass

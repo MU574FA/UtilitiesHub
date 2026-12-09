@@ -36,25 +36,17 @@ from typing import Callable, Iterable
 
 from PIL import Image, ImageOps, ImageStat
 
-from .imaging import FITZ_LOCK as _FITZ_LOCK
+from ._pdf_backend import FITZ_LOCK, fitz
 from .imaging import IMAGE_EXTS
 from .textutil import arabic_fold, fold_accents, normalise
 
-_log = __import__("logging").getLogger(__name__)
+_log = logging.getLogger(__name__)
+log = _log
 
 try:
     import numpy as np
 except ImportError:                                         # optional: only a speed-up / the strict check
     np = None
-try:
-    import pymupdf as fitz
-except ImportError:
-    try:
-        import fitz  # type: ignore
-    except ImportError:
-        fitz = None
-
-log = logging.getLogger(__name__)
 
 FP_VERSION = 2
 QUARANTINE_NAME = "_duplicates"
@@ -185,14 +177,14 @@ def gray_thumb(path: str | Path, kind: str, page: int = 0, size: int = 256):
                 w, h = h, w
             try:
                 im.draft("L", (size * 2, size * 2))             # JPEG: decode at reduced size (much faster)
-            except Exception:
-                _log.debug("ignored error", exc_info=True)
+            except (OSError, ValueError, SyntaxError, RuntimeError):
+                _log.debug("draft decode failed for %s", path, exc_info=True)
             im = _flatten_alpha(ImageOps.exif_transpose(im))
             g = im.convert("L")
         g.thumbnail((size, size))
         return g, (w, h), frames
     if kind == "pdf" and fitz is not None:
-        with _FITZ_LOCK, fitz.open(path) as doc:
+        with FITZ_LOCK, fitz.open(path) as doc:
             n = len(doc)
             pg = doc[min(page, n - 1)]
             r = pg.rect
@@ -256,7 +248,7 @@ def _fp_pdf(fp: Fingerprint, opts: DupOptions) -> None:
     if fitz is None:
         fp.note = "PyMuPDF is not installed: compared by file content only"
         return
-    with _FITZ_LOCK, fitz.open(fp.path) as doc:
+    with FITZ_LOCK, fitz.open(fp.path) as doc:
         if doc.needs_pass:
             fp.note = "encrypted"
             return
@@ -285,7 +277,7 @@ def _fp_pdf(fp: Fingerprint, opts: DupOptions) -> None:
         fp.flat = all(flats)
         if opts.ocr_cfg is not None and not fp.flat:
             from . import ocr
-            with _FITZ_LOCK, fitz.open(fp.path) as doc:
+            with FITZ_LOCK, fitz.open(fp.path) as doc:
                 parts = []
                 for idx in range(min(2, len(doc))):
                     pix = doc[idx].get_pixmap(dpi=150, alpha=False)
@@ -327,6 +319,7 @@ def fingerprint(path: str | Path, opts: DupOptions | None = None) -> Fingerprint
         elif fp.kind in ("text", "office") and opts.use_text:
             _fp_text(fp, opts)
     except Exception as exc:                                  # corrupt file, odd format ...
+        _log.debug("fingerprint failed for %s", p, exc_info=True)
         fp.error = f"{exc.__class__.__name__}: {exc}"
         fp.minhash, fp.page_hashes, fp.text_hash = [], [], ""
     return fp
@@ -541,7 +534,8 @@ def ink_mismatch(a: Fingerprint, b: Fingerprint, rot: int = 0, size: int = INK_S
         busy = ink_c >= 80
         ratios = miss_c[busy] / ink_c[busy] if busy.any() else np.zeros(1, dtype=np.float32)
         return mean, float(ratios.max()), float(np.median(ratios))
-    except Exception:
+    except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError, MemoryError):
+        _log.debug("ink_mismatch failed for %s and %s", a.path, b.path, exc_info=True)
         return None
 
 
@@ -789,18 +783,8 @@ def collect_files(sources: Iterable[str | Path], recursive: bool = True, exts: s
     return out
 
 
-def scan(files: list[Path], opts: DupOptions | None = None, cache: FingerprintCache | None = None,
-         cancelled: Callable[[], bool] | None = None,
-         progress: Callable[[int, int, str], None] | None = None) -> ScanResult:
-    """Find duplicate groups among `files`."""
-    opts = opts or DupOptions()
-    t0 = time.monotonic()
-    cancelled = cancelled or (lambda: False)
-    progress = progress or (lambda d, t, m: None)
-    res = ScanResult(files=len(files), opts=opts)
+def _load_cached_fingerprints(files: list[Path], cache: FingerprintCache | None) -> tuple[list[Fingerprint], list[int]]:
     prints: list[Fingerprint] = [Fingerprint(str(f)) for f in files]
-
-    # 1) fingerprints (cache first, the rest in a few threads)
     todo: list[int] = []
     for i, f in enumerate(files):
         try:
@@ -813,31 +797,37 @@ def scan(files: list[Path], opts: DupOptions | None = None, cache: FingerprintCa
             prints[i] = hit
         else:
             todo.append(i)
+    return prints, todo
+
+
+def _compute_fingerprints(files: list[Path], prints: list[Fingerprint], todo: list[int], opts: DupOptions,
+                          cache: FingerprintCache | None, cancelled: Callable[[], bool],
+                          progress: Callable[[int, int, str], None]) -> None:
     done = len(files) - len(todo)
     progress(done, len(files), f"Reading {len(todo)} new files" if todo else "Everything was cached")
-    if todo:
-        with ThreadPoolExecutor(max_workers=max(1, opts.workers), thread_name_prefix="fp") as pool:
-            futures = {pool.submit(fingerprint, files[i], opts): i for i in todo}
-            for fut in as_completed(futures):
-                i = futures[fut]
-                if cancelled():
-                    for other in futures:
-                        other.cancel()
-                    break
-                try:
-                    prints[i] = fut.result()
-                except Exception as exc:                        # fingerprint() should not raise, but never lose the run
-                    prints[i].error = str(exc)
-                done += 1
-                if cache:
-                    cache.put(prints[i])
-                progress(done, len(files), Path(prints[i].path).name)
-    if cancelled():
-        res.cancelled = True
-        res.seconds = time.monotonic() - t0
-        return res
+    if not todo:
+        return
+    with ThreadPoolExecutor(max_workers=max(1, opts.workers), thread_name_prefix="fp") as pool:
+        futures = {pool.submit(fingerprint, files[i], opts): i for i in todo}
+        for fut in as_completed(futures):
+            i = futures[fut]
+            if cancelled():
+                for other in futures:
+                    other.cancel()
+                break
+            try:
+                prints[i] = fut.result()
+            except Exception as exc:                        # fingerprint() should not raise, but never lose the run
+                _log.debug("fingerprint worker failed for %s", files[i], exc_info=True)
+                prints[i].error = str(exc)
+            done += 1
+            if cache:
+                cache.put(prints[i])
+            progress(done, len(files), Path(prints[i].path).name)
 
-    # 2) exact copies: hash only the files that share a size with another file
+
+def _hash_matching_sizes(prints: list[Fingerprint], cache: FingerprintCache | None,
+                         cancelled: Callable[[], bool], progress: Callable[[int, int, str], None]) -> bool:
     by_size: dict[int, list[int]] = defaultdict(list)
     for i, fp in enumerate(prints):
         if fp.size > 0:
@@ -845,27 +835,55 @@ def scan(files: list[Path], opts: DupOptions | None = None, cache: FingerprintCa
     need = [i for group in by_size.values() if len(group) > 1 for i in group if not prints[i].sha1]
     for n, i in enumerate(need, 1):
         if cancelled():
-            res.cancelled = True
-            return res
+            return False
         progress(n, len(need), f"Comparing bytes: {Path(prints[i].path).name}")
         prints[i].sha1 = file_sha1(prints[i].path, cancelled)
         if cache:
             cache.put(prints[i])
     if cache:
         cache.save()
+    return True
 
-    # 3) candidate pairs -> scores
+
+def _match_candidate_pairs(prints: list[Fingerprint], opts: DupOptions,
+                           cancelled: Callable[[], bool], progress: Callable[[int, int, str], None]) -> list[tuple[int, int, Match]]:
     progress(0, 1, "Looking for look-alikes")
     scored: list[tuple[int, int, Match]] = []
     for i, j in candidate_pairs(prints, opts, cancelled):
         m = compare(prints[i], prints[j], opts)
         if m and m.score >= opts.review_threshold:
             scored.append((i, j, m))
+    return scored
+
+
+def scan(files: list[Path], opts: DupOptions | None = None, cache: FingerprintCache | None = None,
+         cancelled: Callable[[], bool] | None = None,
+         progress: Callable[[int, int, str], None] | None = None) -> ScanResult:
+    """Find duplicate groups among `files`."""
+    opts = opts or DupOptions()
+    t0 = time.monotonic()
+    cancelled = cancelled or (lambda: False)
+    progress = progress or (lambda d, t, m: None)
+    res = ScanResult(files=len(files), opts=opts)
+
+    prints, todo = _load_cached_fingerprints(files, cache)
+    _compute_fingerprints(files, prints, todo, opts, cache, cancelled, progress)
     if cancelled():
         res.cancelled = True
+        res.seconds = time.monotonic() - t0
         return res
 
-    # 4) groups (this is also where the strict picture check runs)
+    if not _hash_matching_sizes(prints, cache, cancelled, progress):
+        res.cancelled = True
+        res.seconds = time.monotonic() - t0
+        return res
+
+    scored = _match_candidate_pairs(prints, opts, cancelled, progress)
+    if cancelled():
+        res.cancelled = True
+        res.seconds = time.monotonic() - t0
+        return res
+
     progress(0, 1, f"Grouping {len(scored)} matches")
     res.groups = build_groups(prints, scored, opts, cancelled)
     res.prints = {fp.path: fp for fp in prints}

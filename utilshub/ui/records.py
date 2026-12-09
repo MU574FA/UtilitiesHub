@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import tkinter as tk
 from dataclasses import dataclass, field
 from tkinter import filedialog, ttk
@@ -14,7 +15,9 @@ from typing import Any, Callable
 
 from ..core.rules import (KIND_LABELS, KINDS, LEVEL_HELP, LEVEL_LABELS, LEVELS, MATCH_MODES, REGEX_SNIPPETS,
                           RULE_LIBRARY, SCOPES, Rule, evaluate_rule)
-from .widgets import (Tooltip, ask_text, confirm, copy_to_clipboard, error, modal, style_text)
+from .widgets import (Tooltip, ask_text, confirm, copy_to_clipboard, error, modal, safe_after_cancel, style_text)
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -226,6 +229,75 @@ class RecordEditor(ttk.Frame):
         self._changed()
 
     # -- form dialog
+    def _build_prop_widget(
+        self,
+        form: ttk.Frame,
+        p: Prop,
+        value: Any,
+        vars_: dict[str, tk.Variable],
+        texts: dict[str, tk.Text],
+        on_change: Callable,
+    ) -> tuple[ttk.Label, tk.Widget]:
+        label = ttk.Label(form, text=p.label)
+        if p.kind == "bool":
+            var = tk.BooleanVar(value=bool(value))
+            widget: tk.Widget = ttk.Checkbutton(form, variable=var)
+        elif p.kind in ("choice", "level"):
+            ch = pairs(self._choices(p))
+            cur = next((lbl for val, lbl in ch if val == value), str(value))
+            var = tk.StringVar(value=cur)
+            widget = ttk.Combobox(form, textvariable=var, values=[lbl for _, lbl in ch], state="readonly", width=p.width)
+        elif p.kind == "text":
+            var = None
+            widget = tk.Text(form, height=p.rows, width=p.width, wrap="word", undo=True)
+            style_text(self, widget)
+            widget.insert("1.0", str(value))
+            texts[p.key] = widget
+        elif p.kind == "list":
+            var = tk.StringVar(value=", ".join(value) if isinstance(value, list) else str(value))
+            widget = ttk.Entry(form, textvariable=var, width=p.width)
+        elif p.kind == "color":
+            var = tk.StringVar(value=str(value))
+            widget = ttk.Entry(form, textvariable=var, width=12)
+        else:
+            var = tk.StringVar(value=str(value) if value is not None else "")
+            widget = ttk.Entry(form, textvariable=var, width=p.width)
+        if var is not None:
+            vars_[p.key] = var
+            var.trace_add("write", on_change)
+        return label, widget
+
+    def _collect_dialog_values(
+        self,
+        working: dict,
+        vars_: dict[str, tk.Variable],
+        texts: dict[str, tk.Text],
+    ) -> dict:
+        d = dict(working)
+        for p in self.props:
+            if p.kind == "text":
+                d[p.key] = texts[p.key].get("1.0", "end").rstrip("\n")
+            elif p.key in vars_:
+                v = vars_[p.key].get()
+                if p.kind == "int":
+                    try:
+                        v = int(float(v))
+                    except (TypeError, ValueError):
+                        v = 0
+                elif p.kind == "float":
+                    try:
+                        v = float(v)
+                    except (TypeError, ValueError):
+                        v = 0.0
+                elif p.kind == "list":
+                    from ..core.textutil import split_list
+                    v = split_list(v)
+                elif p.kind in ("choice", "level"):
+                    labels = {lbl: val for val, lbl in pairs(self._choices(p))}
+                    v = labels.get(v, v)
+                d[p.key] = v
+        return d
+
     def _dialog(self, rec: dict, new: bool = False) -> dict | None:
         top, frame = modal(self, f"{'New' if new else 'Edit'} {self.noun}", self.dialog_width)
         top.resizable(True, True)
@@ -239,30 +311,7 @@ class RecordEditor(ttk.Frame):
         working = copy.deepcopy(rec)
 
         def collect() -> dict:
-            d = dict(working)
-            for p in self.props:
-                if p.kind == "text":
-                    d[p.key] = texts[p.key].get("1.0", "end").rstrip("\n")
-                elif p.key in vars_:
-                    v = vars_[p.key].get()
-                    if p.kind == "int":
-                        try:
-                            v = int(float(v))
-                        except (TypeError, ValueError):
-                            v = 0
-                    elif p.kind == "float":
-                        try:
-                            v = float(v)
-                        except (TypeError, ValueError):
-                            v = 0.0
-                    elif p.kind == "list":
-                        from ..core.textutil import split_list
-                        v = split_list(v)
-                    elif p.kind in ("choice", "level"):
-                        labels = {lbl: val for val, lbl in pairs(self._choices(p))}
-                        v = labels.get(v, v)
-                    d[p.key] = v
-            return d
+            return self._collect_dialog_values(working, vars_, texts)
 
         def update_visibility(*_a) -> None:
             cur = collect()
@@ -272,43 +321,15 @@ class RecordEditor(ttk.Frame):
                 for w in (label, widget):
                     (w.grid if show else w.grid_remove)()
 
-        row = 0
-        for p in self.props:
-            value = working.get(p.key, "")
-            label = ttk.Label(form, text=p.label)
-            if p.kind == "bool":
-                var = tk.BooleanVar(value=bool(value))
-                widget = ttk.Checkbutton(form, variable=var)
-            elif p.kind in ("choice", "level"):
-                ch = pairs(self._choices(p))
-                cur = next((lbl for val, lbl in ch if val == value), str(value))
-                var = tk.StringVar(value=cur)
-                widget = ttk.Combobox(form, textvariable=var, values=[lbl for _, lbl in ch], state="readonly", width=p.width)
-            elif p.kind == "text":
-                var = None
-                widget = tk.Text(form, height=p.rows, width=p.width, wrap="word", undo=True)
-                style_text(self, widget)
-                widget.insert("1.0", str(value))
-                texts[p.key] = widget
-            elif p.kind == "list":
-                var = tk.StringVar(value=", ".join(value) if isinstance(value, list) else str(value))
-                widget = ttk.Entry(form, textvariable=var, width=p.width)
-            elif p.kind == "color":
-                var = tk.StringVar(value=str(value))
-                widget = ttk.Entry(form, textvariable=var, width=12)
-            else:
-                var = tk.StringVar(value=str(value) if value is not None else "")
-                widget = ttk.Entry(form, textvariable=var, width=p.width)
-            if var is not None:
-                vars_[p.key] = var
-                var.trace_add("write", update_visibility)
+        for row, p in enumerate(self.props):
+            label, widget = self._build_prop_widget(form, p, working.get(p.key, ""), vars_, texts, update_visibility)
             label.grid(row=row, column=0, sticky="nw" if p.kind == "text" else "w", padx=(0, 10), pady=3)
             widget.grid(row=row, column=1, sticky="ew", pady=3)
             if p.help:
                 Tooltip(widget, p.help)
                 Tooltip(label, p.help)
             rows[p.key] = (label, widget)
-            row += 1
+
         extra_get: dict[str, Callable] = {}
         if self.dialog_extra:
             holder = ttk.Frame(frame)
@@ -390,7 +411,7 @@ class RuleTester(ttk.LabelFrame):
 
     def schedule(self, *_a) -> None:
         if self._job:
-            self.after_cancel(self._job)
+            safe_after_cancel(self, self._job)
         self._job = self.after(250, self.run)
 
     def run(self) -> None:
@@ -399,7 +420,8 @@ class RuleTester(ttk.LabelFrame):
         sample = self.text.get("1.0", "end-1c")
         try:
             rule = self.get_rule()
-        except Exception:
+        except (ValueError, TypeError, tk.TclError):
+            _log.debug("RuleTester could not construct rule", exc_info=True)
             return
         if not sample.strip():
             self.result.configure(text="Type or paste some text to test this rule.", style="Muted.TLabel")

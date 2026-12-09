@@ -8,6 +8,7 @@ extra clockwise rotation per page, image straightening, which pages to keep, a b
 """
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -17,17 +18,13 @@ from typing import Callable
 from PIL import Image
 
 from . import arabic
-from .textutil import has_arabic
+from ._pdf_backend import fitz
+from .textutil import has_arabic, sanitize_filename
 from .imaging import IMAGE_EXTS, apply_fix, open_rgb, rotate_cw, to_jpeg_bytes
 from .office import OFFICE_EXTS, OfficeError, convert, docx_fallback_pdf
 from .settings import temp_dir
 
-_log = __import__("logging").getLogger(__name__)
-
-try:
-    import pymupdf as fitz
-except ImportError:
-    import fitz  # type: ignore
+_log = logging.getLogger(__name__)
 
 # (image quality, longest image side in px, PDF image dpi): level 0 = the user's own settings
 COMPRESSION_LEVELS = [(None, None, None), (80, 2400, 170), (65, 1800, 130), (50, 1400, 100), (40, 1100, 80)]
@@ -54,6 +51,16 @@ class Piece:
 
 
 @dataclass
+class PageSpec:
+    """One page inside an interactive page organizer (PDF Desk / DocPacker pre-organizer)."""
+    path: str
+    page: int = 0
+    rotation: int = 0                                 # extra clockwise degrees
+    fix: dict | None = None
+    label: str = ""
+
+
+@dataclass
 class AssembleOptions:
     page_size: str = "a4"              # a4 | letter | fit (page matches each image)
     orientation: str = "auto"          # image pages: auto (landscape photos get landscape pages) | portrait
@@ -68,6 +75,7 @@ class AssembleOptions:
     watermark: str = ""
     libreoffice_cmd: str = ""
     office_fallback: bool = True       # plain python-docx rendering when LibreOffice is missing
+    dedupe_pieces: bool = True         # skip identical (path, pages, rotations) pieces unless False
 
 
 @dataclass
@@ -146,7 +154,7 @@ def assemble(pieces: list[Piece], out_path: str | Path, opts: AssembleOptions | 
                 progress(n, len(active), Path(piece.path).name)
             key = (piece.path, tuple(piece.pages) if piece.pages is not None else None, piece.rotate,
                    tuple(sorted(piece.page_rotate.items())))
-            if key in placed:                         # identical pages already in the output
+            if opts.dedupe_pieces and key in placed:  # identical pages already in the output
                 starts[idx] = placed[key]
                 continue
             start = len(out) + 1
@@ -171,8 +179,8 @@ def assemble(pieces: list[Piece], out_path: str | Path, opts: AssembleOptions | 
     if opts.dpi and hasattr(out, "rewrite_images"):
         try:
             out.rewrite_images(dpi_threshold=opts.dpi + 40, dpi_target=opts.dpi, quality=opts.quality)
-        except Exception:
-            _log.debug("ignored error", exc_info=True)
+        except (RuntimeError, ValueError, OSError):
+            _log.debug("rewrite_images failed during assemble", exc_info=True)
     pages = len(out)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,8 +284,8 @@ def compress_pdf(path: str | Path, out_path: str | Path, target_bytes: int = 0) 
             if dpi and hasattr(doc, "rewrite_images"):
                 try:
                     doc.rewrite_images(dpi_threshold=dpi + 40, dpi_target=dpi, quality=q or 90)
-                except Exception:
-                    _log.debug("ignored error", exc_info=True)
+                except (RuntimeError, ValueError, OSError):
+                    _log.debug("rewrite_images failed during compress_pdf", exc_info=True)
             doc.save(str(out_path), garbage=4, deflate=True, clean=True)
         size = os.path.getsize(out_path)
         if target_bytes <= 0 or size <= target_bytes:
@@ -323,6 +331,138 @@ def make_searchable(path: str | Path, out_path: str | Path, cfg) -> int:
     n = len(out)
     out.close()
     return n
+
+
+def pieces_from_pages(pages: list[PageSpec], source_counts: dict[str, int] | None = None) -> list[Piece]:
+    """Group consecutive PageSpecs of the same file into Pieces while preserving order, duplicates, and rotations."""
+    out: list[Piece] = []
+    for spec in pages:
+        rot = spec.rotation % 360
+        fix = spec.fix or None
+        piece = out[-1] if out else None
+        can_append = (
+            piece is not None
+            and piece.path == spec.path
+            and piece.pages is not None
+            and (piece.fix or None) == fix
+            and not (spec.page in piece.pages and rot != piece.page_rotate.get(spec.page, 0))
+        )
+        if not can_append:
+            piece = Piece(spec.path, pages=[], fix=dict(fix) if fix else None, title=Path(spec.path).stem)
+            out.append(piece)
+        piece.pages.append(spec.page)
+        if rot:
+            piece.page_rotate[spec.page] = rot
+    if source_counts is not None:
+        for piece in out:
+            if piece.pages == list(range(source_counts.get(piece.path, -1))) and not piece.page_rotate:
+                piece.pages = None
+    return out
+
+
+def _unique_dest(directory: Path, stem: str, suffix: str) -> Path:
+    dest = directory / f"{stem}{suffix}"
+    n = 2
+    while dest.exists():
+        dest = directory / f"{stem}_{n}{suffix}"
+        n += 1
+    return dest
+
+
+def materialize_organized_pages(
+    pages: list[PageSpec],
+    source_counts: dict[str, int],
+    stage_dir: str | Path,
+    *,
+    mode: str = "separate",
+    combined_name: str = "combined_documents",
+    opts: AssembleOptions | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> list[str]:
+    """Turn organized PageSpecs into files on disk for downstream processing ('separate', 'combined', 'combined_split')."""
+    if not pages:
+        return []
+    stage = Path(stage_dir)
+    base_opts = opts or AssembleOptions()
+    if mode in ("combined", "combined_split"):
+        stage.mkdir(parents=True, exist_ok=True)
+        safe = sanitize_filename(combined_name) or "combined_documents"
+        dest = _unique_dest(stage, safe, ".pdf")
+        pieces = pieces_from_pages(pages, source_counts)
+        run_opts = AssembleOptions(
+            page_size=base_opts.page_size,
+            orientation=base_opts.orientation,
+            margin=base_opts.margin,
+            quality=base_opts.quality,
+            max_px=base_opts.max_px,
+            dpi=base_opts.dpi,
+            bookmarks=base_opts.bookmarks,
+            cover_pages=0,
+            metadata=dict(base_opts.metadata),
+            page_numbers=base_opts.page_numbers,
+            watermark=base_opts.watermark,
+            libreoffice_cmd=base_opts.libreoffice_cmd,
+            office_fallback=base_opts.office_fallback,
+            dedupe_pieces=False,
+        )
+        assemble(pieces, dest, run_opts, progress=progress)
+        return [str(dest)]
+
+    # mode == "separate": split into contiguous runs per source file
+    runs: list[list[PageSpec]] = []
+    for spec in pages:
+        if runs and runs[-1][0].path == spec.path:
+            runs[-1].append(spec)
+        else:
+            runs.append([spec])
+    path_runs: dict[str, int] = {}
+    for run in runs:
+        p = run[0].path
+        path_runs[p] = path_runs.get(p, 0) + 1
+
+    seen_runs: dict[str, int] = {}
+    out_paths: list[str] = []
+    for idx, run in enumerate(runs):
+        if progress:
+            progress(idx, len(runs), Path(run[0].path).name)
+        src = run[0].path
+        src_path = Path(src)
+        untouched = (
+            path_runs[src] == 1
+            and [p.page for p in run] == list(range(source_counts.get(src, -1)))
+            and all((p.rotation % 360) == 0 for p in run)
+        )
+        if untouched:
+            out_paths.append(src)
+            continue
+        stage.mkdir(parents=True, exist_ok=True)
+        if (
+            len(run) == 1
+            and src_path.suffix.lower() in IMAGE_EXTS
+            and run[0].page == 0
+            and source_counts.get(src, 1) == 1
+        ):
+            ext = src_path.suffix.lower() or ".png"
+            dest = _unique_dest(stage, sanitize_filename(src_path.stem) or "image", ext)
+            rotate_image_file(src, run[0].rotation % 360, dest)
+            out_paths.append(str(dest))
+            continue
+        seen_runs[src] = seen_runs.get(src, 0) + 1
+        stem = sanitize_filename(src_path.stem) or "document"
+        if path_runs[src] > 1:
+            stem = f"{stem}_part{seen_runs[src]}"
+        dest = _unique_dest(stage, stem, ".pdf")
+        run_opts = AssembleOptions(
+            page_size=base_opts.page_size,
+            quality=base_opts.quality,
+            bookmarks=False,
+            libreoffice_cmd=base_opts.libreoffice_cmd,
+            office_fallback=base_opts.office_fallback,
+            dedupe_pieces=False,
+        )
+        assemble(pieces_from_pages(run, source_counts), dest, run_opts)
+        out_paths.append(str(dest))
+    return out_paths
 
 
 def set_pdf_metadata(path: str | Path, meta: dict) -> None:

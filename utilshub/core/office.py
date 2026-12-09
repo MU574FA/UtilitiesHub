@@ -6,6 +6,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from ._pdf_backend import fitz
 from .ocr import find_libreoffice
 from .settings import temp_dir
 
@@ -56,7 +57,6 @@ def docx_fallback_pdf(path: Path, out_pdf: Path) -> None:
     """Very plain Word -> PDF (text, headings, tables) for machines without LibreOffice."""
     import html as _html
 
-    import pymupdf as fitz
     import docx
 
     d = docx.Document(str(path))

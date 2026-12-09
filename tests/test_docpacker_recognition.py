@@ -278,6 +278,7 @@ def test_process_folder_now_button_and_flow(tmp_path, monkeypatch):
             ],
         )
         app.settings.set("docpacker.input_folder", str(in_dir), save=False)
+        app.settings.set("docpacker.pre_organize", False, save=False)
         app.show_tool("docpacker")
         dp = app.tools["docpacker"]
         app.root.update()

@@ -5,12 +5,16 @@ recoloured through `theme.style_text(widget)` etc. and registered so a live them
 """
 from __future__ import annotations
 
+import logging
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
 
 from ..core.system import system_prefers_dark
+from .widgets import safe_after_cancel
+
+_log = logging.getLogger(__name__)
 
 LIGHT = dict(bg="#f3f4f6", surface="#ffffff", surface2="#eceef2", fg="#1c2128", muted="#667085", line="#d0d5dd",
              input="#ffffff", ok="#157f3b", warn="#b45309", err="#b42318", info="#1d4ed8", sel_fg="#ffffff",
@@ -48,7 +52,7 @@ class ThemeManager:
 
     def _deferred(self) -> None:
         if self._after:
-            self.root.after_cancel(self._after)
+            safe_after_cancel(self.root, self._after)
         self._after = self.root.after(120, self.apply)
 
     def color(self, name: str) -> str:
@@ -101,15 +105,15 @@ class ThemeManager:
         mode = self.settings.get("ui.theme", "system")
         return system_prefers_dark() if mode == "system" else mode == "dark"
 
-    def apply(self) -> None:
-        self._after = None
+    def _build_palette(self) -> dict[str, str]:
         g = self.settings.get
         self.dark = self.resolve_mode()
         p = dict(DARK if self.dark else LIGHT)
         if g("ui.high_contrast", False):
             p.update(fg="#ffffff" if self.dark else "#000000", line=p["muted"])
         acc = self.accent
-        p["accent"], p["accent_fg"] = acc, ("#0b1220" if self.dark and sum(int(acc[i:i + 2], 16) for i in (1, 3, 5)) > 450 else "#ffffff")
+        p["accent"] = acc
+        p["accent_fg"] = "#0b1220" if self.dark and sum(int(acc[i:i + 2], 16) for i in (1, 3, 5)) > 450 else "#ffffff"
         p["accent_soft"] = _mix(acc, p["surface"], .82 if not self.dark else .72)
         p["accent_hover"] = _mix(acc, "#000000" if not self.dark else "#ffffff", .12)
         p["sel_fg"] = p["accent_fg"]
@@ -117,11 +121,9 @@ class ThemeManager:
             custom = g(f"ui.color_{key}", "")
             if custom:
                 p[key] = custom
-        self.p = p
+        return p
 
-        root, st = self.root, self.style
-        size = int(g("ui.font_size", 10))
-        family = g("ui.font_family", "") or self._default_family()
+    def _configure_fonts(self, family: str, size: int) -> None:
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont", "TkTooltipFont"):
             try:
                 tkfont.nametofont(name).configure(family=family, size=size)
@@ -129,12 +131,14 @@ class ThemeManager:
                 pass
         tkfont.nametofont("TkFixedFont").configure(size=size)
         try:
-            root.tk.call("tk", "scaling", float(g("ui.scale", 1.0)) * root.winfo_fpixels("1i") / 72.0)
+            scale = float(self.settings.get("ui.scale", 1.0))
+            self.root.tk.call("tk", "scaling", scale * self.root.winfo_fpixels("1i") / 72.0)
         except tk.TclError:
             pass
-        pad = DENSITY_PAD.get(g("ui.density", "normal"), 4)
-        rowh = int(DENSITY_ROW.get(g("ui.density", "normal"), 26) * float(g("ui.scale", 1.0)) * size / 10)
 
+    def _configure_ttk_styles(self, p: dict[str, str], family: str, size: int, pad: int, rowh: int) -> None:
+        root, st = self.root, self.style
+        acc = p["accent"]
         st.theme_use("clam")
         root.configure(background=p["bg"])
         base = (family, size)
@@ -231,6 +235,7 @@ class ThemeManager:
         st.configure("Status.TFrame", background=p["surface"])
         st.configure("Status.TLabel", background=p["surface"], foreground=p["muted"])
 
+    def _repaint_registered(self, p: dict[str, str]) -> None:
         for w in list(self._text_widgets):
             if w.winfo_exists():
                 self._paint_text(w)
@@ -244,8 +249,23 @@ class ThemeManager:
         for cb in list(self._callbacks):
             try:
                 cb()
-            except Exception:
+            except tk.TclError:
                 pass
+            except Exception:
+                _log.debug("Theme change callback failed", exc_info=True)
+
+    def apply(self) -> None:
+        self._after = None
+        g = self.settings.get
+        p = self._build_palette()
+        self.p = p
+        size = int(g("ui.font_size", 10))
+        family = g("ui.font_family", "") or self._default_family()
+        self._configure_fonts(family, size)
+        pad = DENSITY_PAD.get(g("ui.density", "normal"), 4)
+        rowh = int(DENSITY_ROW.get(g("ui.density", "normal"), 26) * float(g("ui.scale", 1.0)) * size / 10)
+        self._configure_ttk_styles(p, family, size, pad, rowh)
+        self._repaint_registered(p)
 
     @staticmethod
     def _default_family() -> str:

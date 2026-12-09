@@ -52,12 +52,19 @@ class OptionPage(ttk.Frame):
         head.pack(fill="x")
         if opt.kind != "bool":
             ttk.Label(head, text=opt.label).pack(side="left")
-        self._reset_btns[opt.key] = rb = ttk.Button(head, text="↺", width=2, style="Tiny.TButton",
-                                                     command=lambda o=opt: self._reset(o))
+        self._reset_btns[opt.key] = rb = ttk.Button(
+            head, text="↺", width=2, style="Tiny.TButton", command=lambda o=opt: self._reset(o),
+        )
         rb.pack(side="right")
         Tooltip(rb, "Reset to the default")
         ctl = ttk.Frame(row)
         ctl.pack(fill="x", pady=(2, 0))
+        self._build_control(ctl, head, opt, value, wide)
+        if opt.help:
+            ttk.Label(row, text=opt.help, style="Muted.TLabel", wraplength=620, justify="left").pack(anchor="w", pady=(1, 0))
+        self._paint_reset(opt)
+
+    def _build_control(self, ctl: ttk.Frame, head: ttk.Frame, opt: Opt, value: Any, wide: bool) -> None:
         k = opt.kind
         if k == "bool":
             var = tk.BooleanVar(value=bool(value))
@@ -67,18 +74,21 @@ class OptionPage(ttk.Frame):
             ctl.pack_forget()
         elif k in ("int", "float"):
             var = tk.StringVar(value=str(value))
-            kw = dict(from_=opt.min if opt.min is not None else -10 ** 9, to=opt.max if opt.max is not None else 10 ** 9,
-                      increment=opt.step or (1 if k == "int" else 0.1))
-            sp = ttk.Spinbox(ctl, textvariable=var, width=10, **kw)
-            sp.pack(side="left")
+            kw = dict(
+                from_=opt.min if opt.min is not None else -10 ** 9,
+                to=opt.max if opt.max is not None else 10 ** 9,
+                increment=opt.step or (1 if k == "int" else 0.1),
+            )
+            ttk.Spinbox(ctl, textvariable=var, width=10, **kw).pack(side="left")
             var.trace_add("write", lambda *_: self._commit_num(opt, var.get()))
             self._vars[opt.key] = var
         elif k == "percent":
             var = tk.IntVar(value=int(value))
             lbl = ttk.Label(ctl, text=f"{int(value)}%", width=5)
-            sc = ttk.Scale(ctl, from_=opt.min or 0, to=opt.max or 100, variable=var, length=240,
-                           command=lambda v, o=opt, l=lbl: (l.configure(text=f"{int(float(v))}%"), self._commit(o, int(float(v)))))
-            sc.pack(side="left")
+            ttk.Scale(
+                ctl, from_=opt.min or 0, to=opt.max or 100, variable=var, length=240,
+                command=lambda v, o=opt, l=lbl: (l.configure(text=f"{int(float(v))}%"), self._commit(o, int(float(v)))),
+            ).pack(side="left")
             lbl.pack(side="left", padx=8)
             self._vars[opt.key] = var
         elif k == "choice":
@@ -88,19 +98,23 @@ class OptionPage(ttk.Frame):
             var = tk.StringVar(value=cur)
             cb = ttk.Combobox(ctl, textvariable=var, values=labels, state="readonly", width=32)
             cb.pack(side="left")
-            cb.bind("<<ComboboxSelected>>", lambda e, o=opt, v=var, p=pairs: self._commit(o, next((val for val, l in p if l == v.get()), v.get())))
+            cb.bind(
+                "<<ComboboxSelected>>",
+                lambda e, o=opt, v=var, p=pairs: self._commit(o, next((val for val, l in p if l == v.get()), v.get())),
+            )
             self._vars[opt.key] = var
         elif k in ("folder", "file", "append"):
             var = tk.StringVar(value=str(value))
-            fe = FolderEntry(ctl, var, "dir" if k == "folder" else k, opt.filetypes, width=46, open_button=(k == "folder"))
-            fe.pack(fill="x")
+            FolderEntry(ctl, var, "dir" if k == "folder" else k, opt.filetypes, width=46, open_button=(k == "folder")).pack(fill="x")
             var.trace_add("write", lambda *_: self._commit(opt, var.get().strip()))
             self._vars[opt.key] = var
         elif k == "color":
             var = tk.StringVar(value=str(value))
             ttk.Entry(ctl, textvariable=var, width=12).pack(side="left")
-            ttk.Button(ctl, text="Pick…", style="Tiny.TButton",
-                       command=lambda v=var: v.set(colorchooser.askcolor(parent=self.winfo_toplevel())[1] or v.get())).pack(side="left", padx=4)
+            ttk.Button(
+                ctl, text="Pick…", style="Tiny.TButton",
+                command=lambda v=var: v.set(colorchooser.askcolor(parent=self.winfo_toplevel())[1] or v.get()),
+            ).pack(side="left", padx=4)
             ttk.Button(ctl, text="Clear", style="Tiny.TButton", command=lambda v=var: v.set("")).pack(side="left")
             var.trace_add("write", lambda *_: self._commit(opt, var.get().strip()))
             self._vars[opt.key] = var
@@ -114,8 +128,10 @@ class OptionPage(ttk.Frame):
             var = tk.StringVar(value=str(value))
             ent = ttk.Entry(ctl, textvariable=var, width=opt.width or 46, show="•")
             ent.pack(side="left", fill="x", expand=wide)
-            ttk.Button(ctl, text="Show", style="Tiny.TButton",
-                       command=lambda e=ent: e.configure(show="" if e.cget("show") else "•")).pack(side="left", padx=4)
+            ttk.Button(
+                ctl, text="Show", style="Tiny.TButton",
+                command=lambda e=ent: e.configure(show="" if e.cget("show") else "•"),
+            ).pack(side="left", padx=4)
             var.trace_add("write", lambda *_: self._commit(opt, var.get().strip()))
             self._vars[opt.key] = var
         elif k == "text":
@@ -127,16 +143,12 @@ class OptionPage(ttk.Frame):
         elif k == "list":
             StringListEditor(ctl, self.app, value, lambda v, o=opt: self._commit(o, v), height=5).pack(fill="both", expand=True)
         elif k == "record":
-            factory = EDITORS[opt.editor]
-            factory(ctl, self.app, value, lambda v, o=opt: self._commit(o, v)).pack(fill="both", expand=True)
+            EDITORS[opt.editor](ctl, self.app, value, lambda v, o=opt: self._commit(o, v)).pack(fill="both", expand=True)
         else:                                                 # str
             var = tk.StringVar(value=str(value))
             ttk.Entry(ctl, textvariable=var, width=opt.width or 46).pack(side="left", fill="x", expand=wide)
             var.trace_add("write", lambda *_: self._commit(opt, var.get()))
             self._vars[opt.key] = var
-        if opt.help:
-            ttk.Label(row, text=opt.help, style="Muted.TLabel", wraplength=620, justify="left").pack(anchor="w", pady=(1, 0))
-        self._paint_reset(opt)
 
     def _commit_num(self, opt: Opt, raw: str) -> None:
         try:
@@ -242,16 +254,28 @@ class SettingsWindow(tk.Toplevel):
         self.current: str = ""
         self.show_advanced = tk.BooleanVar(value=False)
 
+        self._build_header()
+        self._build_panes()
+        self._build_footer()
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._fill_nav(self.pages)
+        self.show(page or self.pages[0].id)
+
+    def _build_header(self) -> None:
         top = ttk.Frame(self, padding=(10, 8))
         top.pack(fill="x")
         ttk.Label(top, text="Settings", style="H2.TLabel").pack(side="left")
-        ttk.Checkbutton(top, text="Show advanced options", variable=self.show_advanced,
-                        command=lambda: self.show(self.current, force=True)).pack(side="right", padx=(0, 10))
+        ttk.Checkbutton(
+            top, text="Show advanced options", variable=self.show_advanced,
+            command=lambda: self.show(self.current, force=True),
+        ).pack(side="right", padx=(0, 10))
         self.search = tk.StringVar()
         e = ttk.Entry(top, textvariable=self.search, width=26)
         e.pack(side="right", padx=10)
         Tooltip(e, "Search settings")
         self.search.trace_add("write", lambda *_: self._search())
+
+    def _build_panes(self) -> None:
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True)
         left = ttk.Frame(paned, style="Side.TFrame")
@@ -269,6 +293,8 @@ class SettingsWindow(tk.Toplevel):
         self.desc_lbl.pack(anchor="w", padx=14)
         self.scroll = ScrollFrame(right)
         self.scroll.pack(fill="both", expand=True, padx=(14, 4), pady=6)
+
+    def _build_footer(self) -> None:
         bot = ttk.Frame(self, padding=(10, 6))
         bot.pack(fill="x")
         mb = ttk.Menubutton(bot, text="Backup & restore ▾")
@@ -282,9 +308,6 @@ class SettingsWindow(tk.Toplevel):
         mb.pack(side="left")
         ttk.Button(bot, text="Reset this page", command=self.reset_page).pack(side="left", padx=8)
         ttk.Button(bot, text="Close", style="Accent.TButton", command=self.destroy).pack(side="right")
-        self.bind("<Escape>", lambda e: self.destroy())
-        self._fill_nav(self.pages)
-        self.show(page or self.pages[0].id)
 
     def _fill_nav(self, pages: list[Page]) -> None:
         self._nav_pages = list(pages)
@@ -384,22 +407,7 @@ class SettingsWindow(tk.Toplevel):
         else:
             moved = self._moved_path_opts(page)
             if moved:
-                banner = ttk.Frame(self.scroll.body, padding=(0, 4, 0, 6))
-                banner.pack(fill="x")
-                n_m = len(moved)
-                verb = "is" if n_m == 1 else "are"
-                plural = "" if n_m == 1 else "s"
-                ttk.Label(
-                    banner,
-                    text=f"📁 {n_m} folder & path setting{plural} for {page.title} {verb} in Folders & paths.",
-                    style="Muted.TLabel",
-                ).pack(side="left")
-                ttk.Button(
-                    banner,
-                    text="Open Folders & paths →",
-                    style="Tiny.TButton",
-                    command=lambda t=page.title: self.show("folders", force=True, folders_filter=t),
-                ).pack(side="right")
+                self._render_moved_banner(page, len(moved))
             opts = self._page_opts(page)
             if query:
                 opts = [o for o in opts if query in (o.label + o.help + o.section).lower()] or opts
@@ -409,6 +417,23 @@ class SettingsWindow(tk.Toplevel):
                 page.builder(self.scroll.body, self.app)
         self.scroll.bind_children()
         self.scroll.canvas.yview_moveto(0)
+
+    def _render_moved_banner(self, page: Page, count: int) -> None:
+        banner = ttk.Frame(self.scroll.body, padding=(0, 4, 0, 6))
+        banner.pack(fill="x")
+        verb = "is" if count == 1 else "are"
+        plural = "" if count == 1 else "s"
+        ttk.Label(
+            banner,
+            text=f"📁 {count} folder & path setting{plural} for {page.title} {verb} in Folders & paths.",
+            style="Muted.TLabel",
+        ).pack(side="left")
+        ttk.Button(
+            banner,
+            text="Open Folders & paths →",
+            style="Tiny.TButton",
+            command=lambda t=page.title: self.show("folders", force=True, folders_filter=t),
+        ).pack(side="right")
 
     def reset_page(self) -> None:
         page = next((p for p in self.pages if p.id == self.current), None)

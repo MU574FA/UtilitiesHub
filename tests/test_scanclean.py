@@ -214,7 +214,7 @@ def test_cancel(tmp_path):
 def test_pdf_roundtrip_if_pymupdf_present(tmp_path):
     if sc.fitz is None:
         return                                          # PyMuPDF not installed here: nothing to test
-    import fitz
+    import pymupdf as fitz
     src, out = tmp_path / "s.pdf", tmp_path / "c.pdf"
     doc = fitz.open()
     for img in (scanned(1), Image.new("RGB", (850, 1100), "white")):

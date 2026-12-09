@@ -1,6 +1,7 @@
 """Full-featured Print Center dialog: queue editor, layout/N-up/duplex/page-range settings, live WYSIWYG preview & Win32 spooler."""
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 import threading
@@ -10,9 +11,20 @@ from tkinter import filedialog, ttk
 from typing import Callable
 
 from ..core import printing as P
-from ..core.system import open_path, reveal
+from ._print_tabs import (
+    batch_mark,
+    build_batch_sections,
+    build_bottom_bar,
+    build_extras_tab,
+    build_preview_pane,
+    build_printer_bar,
+    build_queue_tab,
+    build_settings_tab,
+)
 from .viewer import PageViewer
-from .widgets import ScrollFrame, Tooltip, confirm, error, info, modal
+from .widgets import confirm, error, info, modal, safe_after_cancel, set_tab_label
+
+_log = logging.getLogger(__name__)
 
 
 def load_print_settings(app, prefix: str = "file_picker.print_") -> P.PrintSettings:
@@ -224,46 +236,9 @@ class PrintDialog(tk.Toplevel):
         outer = ttk.Frame(self, padding=10)
         outer.pack(fill="both", expand=True)
 
-        # 1. Top Printer Bar
-        pbar = ttk.Frame(outer)
-        pbar.pack(fill="x", pady=(0, 8))
-        ttk.Label(pbar, text="Printer:", style="H3.TLabel").pack(side="left", padx=(0, 6))
-        self.printer_cb = ttk.Combobox(pbar, textvariable=self.printer_disp_var, state="readonly", width=40)
-        self.printer_cb.pack(side="left")
-        self.printer_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_printer_changed())
+        build_printer_bar(self, outer)
+        build_bottom_bar(self, outer)
 
-        self.printer_status_lbl = ttk.Label(pbar, text="Ready", style="Badge.TLabel")
-        self.printer_status_lbl.pack(side="left", padx=(8, 0))
-
-        hide_btn = ttk.Button(pbar, text="Hide", style="Tiny.TButton", command=self.hide_dialog)
-        hide_btn.pack(side="right")
-        Tooltip(hide_btn, "Hide Print Center without losing your queue, page ticks, or settings (Ctrl+H)")
-        ttk.Button(pbar, text="Test Page", style="Tiny.TButton", command=self._send_test_page).pack(side="right", padx=(0, 4))
-        ttk.Button(pbar, text="Properties…", style="Tiny.TButton",
-                   command=lambda: P.open_printer_properties(self.current_settings().printer)).pack(side="right", padx=(0, 4))
-        ttk.Button(pbar, text="Queue…", style="Tiny.TButton",
-                   command=lambda: P.open_printer_queue(self.current_settings().printer)).pack(side="right", padx=(0, 4))
-        ttk.Button(pbar, text="↻ Refresh", style="Tiny.TButton", command=self._refresh_printers).pack(side="right", padx=(0, 4))
-
-        # 2. Pinned Bottom Action Bar (packed before PanedWindow so it never disappears)
-        bot = ttk.Frame(outer)
-        bot.pack(side="bottom", fill="x", pady=(8, 0))
-        self.summary_lbl = ttk.Label(bot, text="", style="Muted.TLabel")
-        self.summary_lbl.pack(side="left")
-
-        self.progress = ttk.Progressbar(bot, mode="determinate", length=150)
-
-        self.print_btn = ttk.Button(bot, text="🖨 Print Now  (Ctrl+Enter)", style="Accent.TButton", command=self.start_print)
-        self.print_btn.pack(side="right")
-        self.close_btn = ttk.Button(bot, text="Close", command=self._on_cancel_or_close)
-        self.close_btn.pack(side="right", padx=(0, 6))
-        self.retry_btn = ttk.Button(bot, text="↻ Retry Failed", command=self.retry_failed)
-        self.save_pdf_btn = ttk.Button(bot, text="💾 Save Print PDF…", command=self.save_print_pdf)
-        self.save_pdf_btn.pack(side="right", padx=(0, 6))
-
-        ttk.Separator(outer, orient="horizontal").pack(side="bottom", fill="x", pady=(6, 0))
-
-        # 3. Main Horizontal Split: Left Tabs | Right Live Preview
         self.panes = ttk.PanedWindow(outer, orient="horizontal")
         self.panes.pack(fill="both", expand=True)
 
@@ -279,334 +254,19 @@ class PrintDialog(tk.Toplevel):
         self.nb.add(self._settings_tab, text="⚙ Layout & Pages")
         self.nb.add(self._extras_tab, text="✨ Covers & Spooler")
 
-        self._build_queue_tab()
-        self._build_settings_tab()
-        self._build_extras_tab()
-
-        # Right: Live WYSIWYG Preview
-        right = ttk.LabelFrame(self.panes, text="Live Print Preview", padding=6)
-        self.panes.add(right, weight=4)
-
-        pv_bar = ttk.Frame(right)
-        pv_bar.pack(fill="x", pady=(0, 4))
-        ttk.Button(pv_bar, text="↻ Refresh", style="Tiny.TButton", command=self.refresh_preview).pack(side="left")
-        ttk.Separator(pv_bar, orient="vertical").pack(side="left", fill="y", padx=6, pady=1)
-        ttk.Button(pv_bar, text="◀", width=3, style="Tiny.TButton",
-                   command=lambda: self.viewer.goto(self.viewer.current_page() - 1)).pack(side="left")
-        self.pv_page_lbl = ttk.Label(pv_bar, text="– / –", width=9, anchor="center")
-        self.pv_page_lbl.pack(side="left")
-        ttk.Button(pv_bar, text="▶", width=3, style="Tiny.TButton",
-                   command=lambda: self.viewer.goto(self.viewer.current_page() + 1)).pack(side="left")
-
-        ttk.Button(pv_bar, text="+", width=2, style="Tiny.TButton",
-                   command=lambda: self.viewer.zoom_by(1.2)).pack(side="right")
-        ttk.Button(pv_bar, text="Fit", style="Tiny.TButton",
-                   command=lambda: self.viewer.fit("page")).pack(side="right", padx=2)
-        ttk.Button(pv_bar, text="−", width=2, style="Tiny.TButton",
-                   command=lambda: self.viewer.zoom_by(1 / 1.2)).pack(side="right")
-
-        self.preview_info_lbl = ttk.Label(right, text="Preparing preview…", style="Muted.TLabel")
-        self.preview_info_lbl.pack(side="bottom", anchor="w", pady=(4, 0))
-
-        # Page tick / exclusion strip
-        sel_bar = ttk.Frame(right)
-        sel_bar.pack(fill="x", pady=(0, 4))
-        self.pv_list_btn = ttk.Button(sel_bar, text="◀ Pages", style="Tiny.TButton", command=self._toggle_pv_list)
-        self.pv_list_btn.pack(side="left", padx=(0, 6))
-        Tooltip(self.pv_list_btn, "Show or hide the sheet checklist")
-        self.pv_include_var = tk.BooleanVar(value=True)
-        self.pv_include_cb = ttk.Checkbutton(
-            sel_bar, text="Include sheet 1", variable=self.pv_include_var,
-            command=self._toggle_current_preview_sheet,
-        )
-        self.pv_include_cb.pack(side="left")
-        self.pv_excluded_lbl = ttk.Label(sel_bar, text="", style="Err.TLabel")
-        self.pv_excluded_lbl.pack(side="left", padx=(6, 0))
-
-        ttk.Button(sel_bar, text="Invert", style="Tiny.TButton", command=self._invert_preview_sheets).pack(side="right")
-        ttk.Button(sel_bar, text="None", style="Tiny.TButton",
-                   command=lambda: self._set_all_preview_sheets(False)).pack(side="right", padx=2)
-        ttk.Button(sel_bar, text="All", style="Tiny.TButton",
-                   command=lambda: self._set_all_preview_sheets(True)).pack(side="right")
-
-        # Current batch indicator bar
-        batch_bar = ttk.Frame(right)
-        batch_bar.pack(fill="x", pady=(0, 4))
-        self.pv_batch_badge = ttk.Label(batch_bar, text="", style="Badge.TLabel")
-        self.pv_batch_badge.pack(side="left")
-        self.pv_kept_lbl = ttk.Label(batch_bar, text="", style="Muted.TLabel")
-        self.pv_kept_lbl.pack(side="right")
-
-        # Body: left batch/sheet checklist + right PageViewer
-        self._pv_body = ttk.Frame(right)
-        self._pv_body.pack(fill="both", expand=True)
-        self._pv_body.rowconfigure(0, weight=1)
-        self._pv_body.columnconfigure(0, weight=0, minsize=175)
-        self._pv_body.columnconfigure(1, weight=1)
-
-        self._pv_list_frame = ttk.Frame(self._pv_body)
-        self._pv_list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.pv_pages_tree = ttk.Treeview(
-            self._pv_list_frame,
-            columns=("sel", "pg", "src"),
-            show="headings",
-            selectmode="browse",
-        )
-        pv_ys = ttk.Scrollbar(self._pv_list_frame, orient="vertical", command=self.pv_pages_tree.yview)
-        self.pv_pages_tree.configure(yscrollcommand=pv_ys.set)
-        pv_ys.pack(side="right", fill="y")
-        self.pv_pages_tree.pack(fill="both", expand=True)
-        for col, head, w, anc in (
-            ("sel", "✔", 26, "center"),
-            ("pg", "#", 28, "e"),
-            ("src", "Batch / Sheet", 112, "w"),
-        ):
-            self.pv_pages_tree.heading(col, text=head)
-            self.pv_pages_tree.column(col, width=w, anchor=anc, stretch=(col == "src"))
-        self.pv_pages_tree.tag_configure("group", foreground=self.app.theme.accent)
-        self.pv_pages_tree.tag_configure("off", foreground=self.app.theme.p["muted"])
-        self.pv_pages_tree.bind("<Button-1>", self._on_pv_tree_click)
-        self.pv_pages_tree.bind("<<TreeviewSelect>>", self._on_pv_tree_select)
-        self.pv_pages_tree.bind("<Double-1>", self._on_pv_tree_double)
-        self.pv_pages_tree.bind("<space>", self._on_pv_tree_space)
-
-        self.viewer = PageViewer(self._pv_body, self.app, show_toolbar=False)
-        self.viewer.mode = "page"
-        self.viewer.grid(row=0, column=1, sticky="nsew")
-        self.viewer.canvas.bind("<Configure>", lambda _e: self._sync_preview_page_lbl(), add="+")
-        self.viewer.canvas.bind("<space>", self._on_viewer_space, add="+")
-        self.after(250, self._poll_preview_page_lbl)
+        build_queue_tab(self)
+        build_settings_tab(self)
+        build_extras_tab(self)
+        build_preview_pane(self, self.panes, PageViewer)
 
     def _build_queue_tab(self) -> None:
-        qbar = ttk.Frame(self._queue_tab)
-        qbar.pack(fill="x", pady=(0, 6))
-        ttk.Button(qbar, text="✔ All", style="Tiny.TButton", command=lambda: self._toggle_all(True)).pack(side="left")
-        ttk.Button(qbar, text="☐ None", style="Tiny.TButton", command=lambda: self._toggle_all(False)).pack(side="left", padx=(4, 0))
-        ttk.Separator(qbar, orient="vertical").pack(side="left", fill="y", padx=6, pady=1)
-        ttk.Button(qbar, text="↑", width=3, style="Tiny.TButton", command=lambda: self._move_selected(-1)).pack(side="left")
-        ttk.Button(qbar, text="↓", width=3, style="Tiny.TButton", command=lambda: self._move_selected(1)).pack(side="left", padx=(2, 0))
-        ttk.Button(qbar, text="✎ Copies / Range…", style="Tiny.TButton", command=self._edit_item_overrides).pack(side="left", padx=(6, 0))
-
-        self.sort_var = tk.StringVar(value=P.SORT_ORDERS[0][1])
-        sort_cb = ttk.Combobox(qbar, textvariable=self.sort_var, values=[v for _, v in P.SORT_ORDERS],
-                               state="readonly", width=18)
-        sort_cb.pack(side="right")
-        sort_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_sort())
-        ttk.Label(qbar, text="Order:", style="Muted.TLabel").pack(side="right", padx=(0, 4))
-
-        host = ttk.Frame(self._queue_tab)
-        host.pack(fill="both", expand=True)
-        cols = ("sel", "name", "file", "pages", "copies", "range", "status")
-        self.q_tree = ttk.Treeview(host, columns=cols, show="headings", selectmode="extended")
-        ys = ttk.Scrollbar(host, orient="vertical", command=self.q_tree.yview)
-        self.q_tree.configure(yscrollcommand=ys.set)
-        ys.pack(side="right", fill="y")
-        self.q_tree.pack(fill="both", expand=True)
-        for col, head, w, anc in (
-            ("sel", "✔", 28, "center"),
-            ("name", "Name", 115, "w"),
-            ("file", "File", 170, "w"),
-            ("pages", "Pages", 48, "e"),
-            ("copies", "Copies", 50, "e"),
-            ("range", "Range", 66, "w"),
-            ("status", "Status", 78, "w"),
-        ):
-            self.q_tree.heading(col, text=head)
-            self.q_tree.column(col, width=w, anchor=anc, stretch=(col == "file"))
-        p = self.app.theme.p
-        self.q_tree.tag_configure("off", foreground=p["muted"])
-        self.q_tree.tag_configure("ok", foreground=p["ok"])
-        self.q_tree.tag_configure("err", foreground=p["err"])
-        self.q_tree.bind("<Double-1>", self._on_q_double)
-
-        menu = tk.Menu(self.q_tree, tearoff=False)
-        menu.add_command(label="Toggle ✔", command=self._toggle_selected)
-        menu.add_command(label="Set Copies / Page Range…", command=self._edit_item_overrides)
-        menu.add_separator()
-        menu.add_command(label="Open file", command=lambda: self._each_selected(lambda it: open_path(it.path)))
-        menu.add_command(label="Show in folder", command=lambda: self._each_selected(lambda it: reveal(it.path)))
-        menu.add_separator()
-        menu.add_command(label="Remove from print list", command=self._remove_selected)
-        self.q_tree.bind("<Button-3>", lambda e: self._popup_q(e, menu))
+        build_queue_tab(self)
 
     def _build_settings_tab(self) -> None:
-        sf = ScrollFrame(self._settings_tab)
-        sf.pack(fill="both", expand=True)
-        body = sf.body
-        body.columnconfigure(0, weight=1)
-
-        # Copies & Quality
-        g1 = ttk.LabelFrame(body, text="Copies & Quality", padding=8)
-        g1.pack(fill="x", padx=4, pady=(4, 6))
-        g1.columnconfigure(1, weight=1)
-        g1.columnconfigure(3, weight=1)
-
-        ttk.Label(g1, text="Copies:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
-        sp_c = ttk.Spinbox(g1, from_=1, to=99, width=6, textvariable=self.copies_var, command=self._on_setting_changed)
-        sp_c.grid(row=0, column=1, sticky="w", pady=3)
-        ttk.Checkbutton(g1, text="Collate (1,2,3  1,2,3)", variable=self.collate_var,
-                        command=self._on_setting_changed).grid(row=0, column=2, columnspan=2, sticky="w", padx=(10, 0), pady=3)
-
-        ttk.Label(g1, text="Two-sided:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
-        dup_cb = ttk.Combobox(g1, textvariable=self.duplex_var, values=[v for _, v in P.DUPLEX_MODES], state="readonly")
-        dup_cb.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
-        dup_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed())
-
-        ttk.Label(g1, text="Color:").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=3)
-        col_cb = ttk.Combobox(g1, textvariable=self.color_var, values=[v for _, v in P.COLOR_MODES], state="readonly", width=22)
-        col_cb.grid(row=2, column=1, sticky="ew", pady=3)
-        col_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g1, text="DPI:").grid(row=2, column=2, sticky="w", padx=(12, 6), pady=3)
-        dpi_cb = ttk.Combobox(g1, textvariable=self.dpi_var, values=[150, 200, 300], state="readonly", width=8)
-        dpi_cb.grid(row=2, column=3, sticky="w", pady=3)
-        dpi_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed())
-
-        # Paper & Layout
-        g2 = ttk.LabelFrame(body, text="Paper & Layout", padding=8)
-        g2.pack(fill="x", padx=4, pady=(0, 6))
-        g2.columnconfigure(1, weight=1)
-        g2.columnconfigure(3, weight=1)
-
-        ttk.Label(g2, text="Paper size:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
-        pap_cb = ttk.Combobox(g2, textvariable=self.paper_var, values=[v for _, v in P.PAPER_SIZES], state="readonly")
-        pap_cb.grid(row=0, column=1, sticky="ew", pady=3)
-        pap_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g2, text="Orientation:").grid(row=0, column=2, sticky="w", padx=(12, 6), pady=3)
-        ori_cb = ttk.Combobox(g2, textvariable=self.orient_var, values=[v for _, v in P.ORIENTATIONS], state="readonly")
-        ori_cb.grid(row=0, column=3, sticky="ew", pady=3)
-        ori_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g2, text="Scaling:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
-        scl_cb = ttk.Combobox(g2, textvariable=self.scale_var, values=[v for _, v in P.SCALE_MODES], state="readonly")
-        scl_cb.grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
-        scl_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g2, text="Margins / Shift (mm):").grid(row=2, column=0, sticky="nw", padx=(0, 6), pady=4)
-        m_box = ttk.Frame(g2)
-        m_box.grid(row=2, column=1, columnspan=3, sticky="ew", pady=3)
-        m_specs = (
-            ("Left:", self.margin_left_var, 0, 0),
-            ("Top:", self.margin_top_var, 0, 2),
-            ("Right:", self.margin_right_var, 1, 0),
-            ("Bottom:", self.margin_bottom_var, 1, 2),
-        )
-        for lbl, mvar, r_i, c_i in m_specs:
-            ttk.Label(m_box, text=lbl, style="Muted.TLabel").grid(row=r_i, column=c_i, sticky="w", padx=(0, 4), pady=2)
-            sp = ttk.Spinbox(m_box, from_=0, to=100, increment=1, width=6, textvariable=mvar,
-                             command=lambda: self._on_setting_changed(preview=True))
-            sp.grid(row=r_i, column=c_i + 1, sticky="w", padx=(0, 12), pady=2)
-            sp.bind("<Return>", lambda _e: self._on_setting_changed(preview=True))
-            sp.bind("<FocusOut>", lambda _e: self._on_setting_changed(preview=True))
-            Tooltip(sp, "Increase a side's margin (mm) to shift printed content away from a faded/unprinted printer edge.")
-        rst_m = ttk.Button(m_box, text="Reset 6mm", style="Tiny.TButton", command=self._reset_margins)
-        rst_m.grid(row=1, column=4, sticky="w", pady=2)
-
-        ttk.Label(g2, text="Pages / sheet:").grid(row=3, column=0, sticky="w", padx=(0, 6), pady=3)
-        nup_row = ttk.Frame(g2)
-        nup_row.grid(row=3, column=1, columnspan=3, sticky="w", pady=3)
-        for n in (1, 2, 4):
-            ttk.Radiobutton(nup_row, text=f"{n}-up", value=n, variable=self.nup_var,
-                            command=lambda: self._on_setting_changed(preview=True)).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(nup_row, text="Draw cell borders", variable=self.nup_border_var,
-                        command=lambda: self._on_setting_changed(preview=True)).pack(side="left", padx=(6, 0))
-
-        # Page Selection
-        g3 = ttk.LabelFrame(body, text="Page Selection", padding=8)
-        g3.pack(fill="x", padx=4, pady=(0, 6))
-        g3.columnconfigure(1, weight=1)
-        g3.columnconfigure(3, weight=1)
-
-        ttk.Label(g3, text="Pages:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
-        scp_cb = ttk.Combobox(g3, textvariable=self.scope_var, values=[v for _, v in P.PAGE_SCOPES], state="readonly")
-        scp_cb.grid(row=0, column=1, sticky="ew", pady=3)
-        scp_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_scope_changed())
-
-        ttk.Label(g3, text="Range:").grid(row=0, column=2, sticky="w", padx=(12, 6), pady=3)
-        self.range_entry = ttk.Entry(g3, textvariable=self.range_var)
-        self.range_entry.grid(row=0, column=3, sticky="ew", pady=3)
-        Tooltip(self.range_entry, "Examples: 1-3, 5, 7-")
-        self.range_entry.bind("<FocusOut>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g3, text="Subset:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
-        sub_cb = ttk.Combobox(g3, textvariable=self.subset_var, values=[v for _, v in P.PAGE_SUBSETS], state="readonly")
-        sub_cb.grid(row=1, column=1, sticky="ew", pady=3)
-        sub_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Checkbutton(g3, text="Reverse page order", variable=self.reverse_var,
-                        command=lambda: self._on_setting_changed(preview=True)).grid(row=1, column=2, columnspan=2, sticky="w", padx=(12, 0), pady=3)
-
-        self._on_scope_changed(initial=True)
-        for v in (self.copies_var, self.margin_left_var, self.margin_top_var, self.margin_right_var, self.margin_bottom_var):
-            v.trace_add("write", lambda *_a: self._update_summary())
-        sf.bind_children()
+        build_settings_tab(self)
 
     def _build_extras_tab(self) -> None:
-        g1 = ttk.LabelFrame(self._extras_tab, text="Cover Sheets & Headers / Footers", padding=8)
-        g1.pack(fill="x", pady=(0, 6))
-        g1.columnconfigure(1, weight=1)
-
-        ttk.Label(g1, text="Separator:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
-        sep_cb = ttk.Combobox(g1, textvariable=self.sep_var, values=[v for _, v in P.SEPARATOR_MODES], state="readonly")
-        sep_cb.grid(row=0, column=1, sticky="ew", pady=3)
-        sep_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g1, text="Header:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
-        he = ttk.Entry(g1, textvariable=self.header_var)
-        he.grid(row=1, column=1, sticky="ew", pady=3)
-        he.bind("<FocusOut>", lambda _e: self._on_setting_changed(preview=True))
-
-        ttk.Label(g1, text="Footer:").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=3)
-        f_row = ttk.Frame(g1)
-        f_row.grid(row=2, column=1, sticky="ew", pady=3)
-        f_row.columnconfigure(0, weight=1)
-        fe = ttk.Entry(f_row, textvariable=self.footer_var)
-        fe.grid(row=0, column=0, sticky="ew")
-        fe.bind("<FocusOut>", lambda _e: self._on_setting_changed(preview=True))
-        ttk.Button(f_row, text="Preset", style="Tiny.TButton", command=self._apply_footer_preset).grid(row=0, column=1, padx=(4, 0))
-        Tooltip(fe, "Placeholders: {name}, {file}, {page}, {total}, {date}")
-
-        g2 = ttk.LabelFrame(self._extras_tab, text="Batching & Print Engine", padding=8)
-        g2.pack(fill="x", pady=(0, 6))
-        g2.columnconfigure(1, weight=1)
-
-        ttk.Label(g2, text="Job batching:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
-        jm_cb = ttk.Combobox(g2, textvariable=self.job_mode_var, values=[v for _, v in P.JOB_MODES], state="readonly")
-        jm_cb.grid(row=0, column=1, sticky="ew", pady=3)
-
-        ttk.Label(g2, text="Engine:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
-        m_cb = ttk.Combobox(g2, textvariable=self.method_var, values=[v for _, v in P.PRINT_METHODS], state="readonly")
-        m_cb.grid(row=1, column=1, sticky="ew", pady=3)
-
-        ttk.Label(g2, text="Delay (sec):").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=3)
-        d_row = ttk.Frame(g2)
-        d_row.grid(row=2, column=1, sticky="ew", pady=3)
-        sp_d = ttk.Spinbox(d_row, from_=0, to=120, increment=0.5, width=7, textvariable=self.delay_var,
-                           command=self._on_setting_changed)
-        sp_d.pack(side="left")
-        Tooltip(sp_d, "Pause (in seconds) between each file/batch (or copy). Works in all batching modes.")
-        wait_cb = ttk.Checkbutton(d_row, text="Wait for printer before delay", variable=self.wait_job_var,
-                                  command=self._on_setting_changed)
-        wait_cb.pack(side="left", padx=(10, 0))
-        Tooltip(wait_cb, "Wait until the previous job leaves the Windows print spooler before starting the delay countdown.")
-        self.delay_var.trace_add("write", lambda *_a: self._update_summary())
-
-        g3 = ttk.LabelFrame(self._extras_tab, text="Active Printer Spooler Queue", padding=8)
-        g3.pack(fill="both", expand=True)
-        sbar = ttk.Frame(g3)
-        sbar.pack(fill="x", pady=(0, 4))
-        ttk.Button(sbar, text="↻ Refresh", style="Tiny.TButton", command=self._refresh_spooler).pack(side="left")
-        ttk.Button(sbar, text="Pause", style="Tiny.TButton", command=lambda: self._pause_resume(True)).pack(side="left", padx=4)
-        ttk.Button(sbar, text="Resume", style="Tiny.TButton", command=lambda: self._pause_resume(False)).pack(side="left")
-        ttk.Button(sbar, text="Cancel Job", style="Tiny.TButton", command=self._cancel_spool_job).pack(side="right")
-
-        self.spool_tree = ttk.Treeview(g3, columns=("id", "doc", "pages", "status"), show="headings", height=5, selectmode="browse")
-        for col, head, w, anc in (("id", "ID", 52, "e"), ("doc", "Document", 200, "w"),
-                                  ("pages", "Pages", 55, "e"), ("status", "Status", 95, "w")):
-            self.spool_tree.heading(col, text=head)
-            self.spool_tree.column(col, width=w, anchor=anc, stretch=(col == "doc"))
-        self.spool_tree.pack(fill="both", expand=True)
+        build_extras_tab(self)
 
     # ------------------------------------------------------------------ printers & spooler
     def _refresh_printers(self) -> None:
@@ -673,7 +333,7 @@ class PrintDialog(tk.Toplevel):
         try:
             P.cancel_print_job(pname, int(sel[0]))
             self._refresh_spooler()
-        except Exception as exc:
+        except (P.PrintError, OSError, ValueError) as exc:
             error(self, str(exc))
 
     def _send_test_page(self) -> None:
@@ -702,16 +362,15 @@ class PrintDialog(tk.Toplevel):
             rg = it.page_range or "auto"
             st = self._item_status.get(idx, "Ready" if it.enabled else "Skipped")
             tags = ("err",) if "Failed" in st else ("ok",) if "Sent" in st else (() if it.enabled else ("off",))
-            self.q_tree.insert("", "end", iid=str(idx),
-                               values=("✔" if it.enabled else "—", it.label, it.path.name, pg, cp, rg, st),
-                               tags=tags)
-        self._set_tab_label(self._queue_tab, f"📄 Queue ({sum(1 for i in self.items if i.enabled)}/{len(self.items)})")
+            self.q_tree.insert(
+                "", "end", iid=str(idx),
+                values=("✔" if it.enabled else "—", it.label, it.path.name, pg, cp, rg, st),
+                tags=tags,
+            )
+        set_tab_label(self.nb, self._queue_tab, f"📄 Queue ({sum(1 for i in self.items if i.enabled)}/{len(self.items)})")
 
     def _set_tab_label(self, tab: ttk.Frame, text: str) -> None:
-        try:
-            self.nb.tab(tab, text=text)
-        except (tk.TclError, TypeError):
-            pass
+        set_tab_label(self.nb, tab, text)
 
     def _count_pages_async(self) -> None:
         items_snapshot = list(enumerate(self.items))
@@ -883,7 +542,7 @@ class PrintDialog(tk.Toplevel):
 
     def _schedule_preview(self) -> None:
         if self._preview_after:
-            self.after_cancel(self._preview_after)
+            safe_after_cancel(self, self._preview_after)
         self._preview_after = self.after(300, self.refresh_preview)
 
     def refresh_preview(self) -> None:
@@ -933,26 +592,7 @@ class PrintDialog(tk.Toplevel):
         self._preview_labels = list(comp.sheet_labels)
         self._preview_groups = list(comp.sheet_groups)
 
-        # Build per-batch grouping & section header banners for PageViewer
-        self._batch_sheets.clear()
-        self._batch_titles.clear()
-        batch_order: list[str] = []
-        raw_titles: dict[str, str] = {}
-        for idx, (bid, btitle) in enumerate(self._preview_groups):
-            if bid not in self._batch_sheets:
-                batch_order.append(bid)
-                self._batch_sheets[bid] = []
-                raw_titles[bid] = btitle
-            self._batch_sheets[bid].append(idx)
-
-        section_headers: dict[int, tuple[str, str]] = {}
-        total_batches = len(batch_order)
-        for bnum, bid in enumerate(batch_order, 1):
-            idxs = self._batch_sheets[bid]
-            btitle = raw_titles[bid]
-            self._batch_titles[bid] = (bnum, btitle)
-            banner_title = f"Batch {bnum}/{total_batches}  •  {btitle}" if total_batches > 1 else btitle
-            section_headers[idxs[0]] = (banner_title, f"{len(idxs)} sheet(s)")
+        self._batch_sheets, self._batch_titles, section_headers, total_batches = build_batch_sections(self._preview_groups)
 
         self.viewer.show(comp.pdf_path)
         self.viewer.set_section_headers(section_headers)
@@ -991,15 +631,7 @@ class PrintDialog(tk.Toplevel):
         self._update_kept_badge()
 
     def _batch_mark(self, bid: str) -> str:
-        idxs = self._batch_sheets.get(bid, [])
-        if not idxs:
-            return "—"
-        kept = sum(1 for i in idxs if i not in self._excluded_sheets)
-        if kept == len(idxs):
-            return "✔"
-        if kept == 0:
-            return "—"
-        return "◐"
+        return batch_mark(self._batch_sheets, self._excluded_sheets, bid)
 
     def _update_kept_badge(self) -> None:
         total = len(self._preview_labels)
@@ -1215,9 +847,10 @@ class PrintDialog(tk.Toplevel):
                 return
             excl = set(self._excluded_sheets) if self._excluded_sheets else None
         else:
-            targets = [P.PrintItem(it.path, it.label, it.copies, it.page_range,
-                                   enabled=(idx in indices), page_count=it.page_count)
-                       for idx, it in enumerate(self.items)]
+            targets = [
+                P.PrintItem(it.path, it.label, it.copies, it.page_range, enabled=(idx in indices), page_count=it.page_count)
+                for idx, it in enumerate(self.items)
+            ]
             excl = None
         enabled_cnt = sum(1 for it in targets if it.enabled)
         if not enabled_cnt:
@@ -1335,21 +968,15 @@ class PrintDialog(tk.Toplevel):
             self._cancel_ev.set()
         self._closed = True
         if self._preview_after:
-            try:
-                self.after_cancel(self._preview_after)
-            except Exception:
-                pass
+            safe_after_cancel(self, self._preview_after)
         try:
             save_print_settings(self.app, self.current_settings(), self.settings_prefix)
-        except Exception:
-            pass
-        try:
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
-        except Exception:
-            pass
+        except (tk.TclError, OSError, ValueError):
+            _log.debug("Could not save print settings on close", exc_info=True)
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
         if self.on_visibility_change:
             try:
                 self.on_visibility_change("closed")
-            except Exception:
+            except tk.TclError:
                 pass
         self.destroy()

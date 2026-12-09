@@ -34,7 +34,7 @@ class ThumbItem:
 class ThumbGrid(ttk.Frame):
     PAD = 10
 
-    def __init__(self, parent: tk.Misc, app, size: int | None = None, toolbar: bool = True) -> None:
+    def __init__(self, parent: tk.Misc, app, size: int | None = None, toolbar: bool = True, bind_keys: bool = True) -> None:
         super().__init__(parent)
         self.app = app
         self.size = size or app.settings.get_int("preview.thumb_size", 140)
@@ -42,6 +42,7 @@ class ThumbGrid(ttk.Frame):
         self.on_change: Callable[[], None] | None = None
         self.on_select: Callable[[list[ThumbItem]], None] | None = None
         self.on_open: Callable[[ThumbItem], None] | None = None
+        self.on_context: Callable[[Any, int], None] | None = None
         self._photos: dict[tuple, ImageTk.PhotoImage] = {}
         self._pending: set[tuple] = set()
         self._pos: list[tuple[int, int, int, int]] = []     # x, y, w, h per item
@@ -63,11 +64,13 @@ class ThumbGrid(ttk.Frame):
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._motion)
         self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.canvas.bind("<Button-3>", self._right_click)
         self.canvas.bind("<Double-1>", self._double)
-        self.canvas.bind("<Delete>", lambda e: self.delete_selected())
-        self.canvas.bind("<Control-a>", lambda e: self.select_all())
-        self.canvas.bind("<Left>", lambda e: self.move_selected(-1))
-        self.canvas.bind("<Right>", lambda e: self.move_selected(1))
+        if bind_keys:
+            self.canvas.bind("<Delete>", lambda e: self.delete_selected())
+            self.canvas.bind("<Control-a>", lambda e: self.select_all())
+            self.canvas.bind("<Left>", lambda e: self.move_selected(-1))
+            self.canvas.bind("<Right>", lambda e: self.move_selected(1))
         app.theme.on_change(self.redraw)
 
     def _toolbar(self) -> None:
@@ -117,6 +120,54 @@ class ThumbGrid(ttk.Frame):
         self._notify_select()
         return "break"
 
+    def clear_selection(self) -> None:
+        for i in self.items:
+            i.selected = False
+        self.redraw()
+        self._notify_select()
+
+    def select_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self.items)):
+            return
+        for i, it in enumerate(self.items):
+            it.selected = i == idx
+        self._anchor = idx
+        self.redraw()
+        self._notify_select()
+
+    def move_selected_to(self, edge: str) -> None:
+        sel = self.selected()
+        if not sel:
+            return
+        moving = [i for i in self.items if i.selected]
+        rest = [i for i in self.items if not i.selected]
+        self.items = (moving + rest) if edge == "start" else (rest + moving)
+        self._changed()
+
+    def duplicate_selected(self) -> None:
+        if not self.selected():
+            return
+        new_items: list[ThumbItem] = []
+        for it in self.items:
+            new_items.append(it)
+            if it.selected:
+                new_items.append(
+                    ThumbItem(
+                        it.path,
+                        it.page,
+                        it.rotation,
+                        dict(it.fix) if it.fix else None,
+                        it.label,
+                        it.data,
+                        it.badge,
+                        selected=False,
+                        uid=0,
+                    )
+                )
+        self.set_items(new_items)
+        if self.on_change:
+            self.on_change()
+
     def _notify_select(self) -> None:
         if self.on_select:
             self.on_select(self.selected())
@@ -146,6 +197,8 @@ class ThumbGrid(ttk.Frame):
 
     # ------------------------------------------------------------------ drawing
     def redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         c, p = self.canvas, self.app.theme.p
         c.delete("all")
         cw = max(self.canvas.winfo_width(), 200)
@@ -172,8 +225,11 @@ class ThumbGrid(ttk.Frame):
             c.create_text(x + self.size // 2, y + int(self.size * 1.42) + 14, text=f"{n + 1}. {label}"[:34],
                           fill=p["fg"], width=self.size, tags=f"c{n}")
             if it.badge:
-                c.create_text(x + 6, y + 6, anchor="nw", text=it.badge[:18], fill=p["accent_fg"], tags=f"c{n}")
-                c.bbox(c.find_withtag("current")) if False else None
+                badge_txt = it.badge[:18]
+                bw = min(self.size - 8, max(36, len(badge_txt) * 7 + 12))
+                c.create_rectangle(x + 4, y + 4, x + 4 + bw, y + 20, fill=self.app.theme.accent, outline="", tags=f"c{n}")
+                c.create_text(x + 10, y + 12, anchor="w", text=badge_txt, fill=p["accent_fg"],
+                              font=("TkDefaultFont", 8, "bold"), tags=f"c{n}")
             if it.rotation:
                 c.create_text(x + self.size - 4, y + 4, anchor="ne", text=f"↻{it.rotation}°", fill=p["warn"], tags=f"c{n}")
         rows = (len(self.items) + cols - 1) // cols
@@ -277,6 +333,19 @@ class ThumbGrid(ttk.Frame):
         at = target - before
         self.items = rest[:at] + moving + rest[at:]
         self._changed()
+
+    def _right_click(self, e) -> None:
+        self.canvas.focus_set()
+        n = self._hit(e.x, e.y)
+        if n >= 0 and not self.items[n].selected:
+            for i in self.items:
+                i.selected = False
+            self.items[n].selected = True
+            self._anchor = n
+            self.redraw()
+            self._notify_select()
+        if self.on_context:
+            self.on_context(e, n)
 
     def _double(self, e) -> None:
         n = self._hit(e.x, e.y)

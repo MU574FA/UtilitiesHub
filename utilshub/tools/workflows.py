@@ -7,6 +7,7 @@ workflow being edited, the saved ones), runs a workflow in a background job and 
 """
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -20,9 +21,10 @@ from ..core.workflow import (BRICKS, TEMPLATES, Params, RunEnv, Step, StepResult
                              check_workflow, export_workflow, import_workflow, run_workflow)
 from ..ui.lego import BrickPalette, BrickStack, BrickView
 from ..ui.lego_layout import reorder
-from ..ui.widgets import FolderEntry, LogView, ask_text, confirm, error, tip
+from ..ui.widgets import FolderEntry, LogView, ask_text, confirm, error, init_sashes, tip
 from .base import Command, Tool
 
+_log = logging.getLogger(__name__)
 _LEVEL = {"ok": "ok", "warn": "warn", "error": "error", "skipped": "info", "stopped": "warn"}
 
 
@@ -64,11 +66,23 @@ class WorkflowsTool(Tool):
 
     # ------------------------------------------------------------------ UI
     def build(self, parent: ttk.Frame) -> None:
+        self._build_header(parent)
+        self._build_toolbar(parent)
+        self._build_run_bar(parent)
+        self._build_panes(parent)
+
+        last = self.get("last")
+        if last and self.store.get(last):
+            self.wf, self.saved_name = self.store.get(last).copy(), last
+        self._refresh_all()
+
+    def _build_header(self, parent: ttk.Frame) -> None:
         head = ttk.Frame(parent)
         head.pack(fill="x")
         ttk.Label(head, text="Workflows", style="H2.TLabel").pack(side="left")
         ttk.Label(head, text="   Snap bricks together to make your own procedure.", style="Muted.TLabel").pack(side="left")
 
+    def _build_toolbar(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(4, 4))
         self.name_var = tk.StringVar()
@@ -89,6 +103,7 @@ class WorkflowsTool(Tool):
         ttk.Button(bar, text="Import…", command=self.import_file).pack(side="right")
         ttk.Button(bar, text="Export…", command=self.export_file).pack(side="right", padx=2)
 
+    def _build_run_bar(self, parent: ttk.Frame) -> None:
         run = ttk.Frame(parent)
         run.pack(fill="x", pady=(4, 0), side="bottom")
         self.log_view = LogView(parent, height=4)
@@ -105,6 +120,7 @@ class WorkflowsTool(Tool):
         self.open_btn = ttk.Button(run, text="Open results", command=self.open_results, state="disabled")
         self.open_btn.pack(side="right")
 
+    def _build_panes(self, parent: ttk.Frame) -> None:
         panes = ttk.PanedWindow(parent, orient="horizontal")
         panes.pack(fill="both", expand=True)
         self.stack = BrickStack(panes, self.app.theme, on_select=self.select, on_reorder=self._reorder,
@@ -116,16 +132,11 @@ class WorkflowsTool(Tool):
         panes.add(self.side, weight=1)
         try:
             panes.pane(self.palette, weight=0)
-            self.frame.after(50, lambda: panes.sashpos(0, 205) if self.frame.winfo_exists() else None)
         except tk.TclError:
             pass
+        init_sashes(panes, 205, delay_ms=50)
         self.palette.configure(width=205)
         self.side.configure(width=270)
-
-        last = self.get("last")
-        if last and self.store.get(last):
-            self.wf, self.saved_name = self.store.get(last).copy(), last
-        self._refresh_all()
 
     # ------------------------------------------------------------------ data helpers
     def _view(self, i: int, step: Step) -> BrickView:
@@ -136,6 +147,7 @@ class WorkflowsTool(Tool):
         try:
             summary = b.summary(Params(b, step.params)) if b.summary else ""
         except Exception:
+            _log.debug("Failed to format brick summary for %s", step.brick, exc_info=True)
             summary = ""
         res = self.results.get(i)
         badge = ""
@@ -486,10 +498,7 @@ class WorkflowsTool(Tool):
 
     # ------------------------------------------------------------------ input files
     def choose_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Files for the workflow", initialdir=self.input_dir(),
-                                            parent=self.frame.winfo_toplevel())
-        if paths:
-            self.set_inputs(list(paths))
+        self.pick_files_into((), self.set_inputs, title="Files for the workflow", file_dialog=filedialog)
 
     def set_inputs(self, paths: list[str]) -> None:
         self.inputs = paths

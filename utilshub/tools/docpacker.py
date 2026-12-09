@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,35 +10,32 @@ from tkinter import filedialog, ttk
 
 from ..core import aidocs, ocr, whatsapp as wa
 from ..core.aidocs import AiContext, detect_groups  # noqa: F401  (detect_groups is re-exported here)
-from ..core.aitasks import FieldAsk
-from ..core.candidate_lookup import SheetSource, find_candidate, resolve_tool_sheet_sources
-from ..core.sheets import SheetError
 from ..core.docpack_util import (  # noqa: F401  (re-exported)
     compress_at_least, custom_keys, draw_cover, page_info, visa_remaining_days,
 )
 from ..core.dates import parse_any_date
 from ..core.doctypes import CheckContext, DocType, default_doctypes, run_check
-from ..core.fileops import resolve_target
 from ..core.mrz import looks_like_passport
 from ..core.nationality import detect_nationality_from_documents, normalize_nationality
-from ..core.pdfops import AssembleOptions, Piece, assemble
+from ..core.pdfops import Piece
 from ..core.readers import DocInfo, ReadOptions, read_document, supported_extensions
 from ..core.schema import Opt
 from ..core.system import open_path
-from ..core.templates import render, render_folder, tidy_filename
-from ..core.textutil import format_page_ranges, parse_page_ranges
-from ..core.textutil import slugify
+from ..core.templates import render, tidy_filename
+from ..core.textutil import format_page_ranges, slugify
 from ..ui.autocomplete import attach as autocomplete
 from ..ui.date_fetch import DateFetchDropdown
 from ..ui.nationality_fetch import NationalityFetchDropdown
-from ..ui.thumbs import ThumbGrid, ThumbItem
+from ..ui.page_organizer import ORGANIZER_PICK_EXTS
+from ..ui.thumbs import ThumbGrid, ThumbItem  # noqa: F401  (resolved via docpacker in _docpacker_helpers)
 from ..ui.viewer import PageViewer
 from ..ui.visa_dialogs import show_candidate_info_popup
 from ..ui.whatsapp_import import WhatsAppImport
-from ..ui.widgets import DataTable, Tooltip, confirm, error, info as info_box, modal
+from ..ui.widgets import DataTable, Tooltip, confirm, error, info as info_box, init_sashes, modal, safe_after_cancel
+from . import _docpacker_helpers as _H
 from .base import Command, Tool
 
-_log = __import__("logging").getLogger(__name__)
+_log = logging.getLogger(__name__)
 
 UNASSIGNED, EXCLUDED = "", "__skip__"
 SEVERITY = {"fail": 4, "warn": 3, "manual": 2, "info": 1, "ok": 0, "manual_ok": 0, "skip": 0}
@@ -91,6 +89,10 @@ class DocPacker(Tool):
     order = 20
     input_path_key = "input_folder"
     output_path_key = "output_folder"
+    sheet_prefix = "docpacker"
+    sheet_col_key = "info_name_column"
+    sheet_label = "DocPacker sheet"
+    sheet_fallbacks = (("candidate_lookup", "info_name_column", "Candidate Lookup sheet"),)
     description = "Recognise a person's documents, check them, fix pages by hand and build one PDF package."
 
     @classmethod
@@ -128,6 +130,17 @@ class DocPacker(Tool):
             Opt("docpacker.info_header_row", 1, "Row that holds the column headings", "int", min=1, max=50,
                 section="Candidate info"),
             Opt("docpacker.recursive", True, "Look inside sub-folders when adding a folder", "bool", section="Adding files"),
+            Opt("docpacker.pre_organize", True, "Open Page Organizer pop-up before processing files", "bool",
+                section="Adding files",
+                help="Combine all added files into a PDF Desk pop-up window with shortcuts to rearrange, rotate, delete, or merge pages before recognition and checks."),
+            Opt("docpacker.organizer_mode", "separate", "How Page Organizer sends pages to Doc Packer", "choice",
+                section="Adding files",
+                choices=[
+                    ("separate", "Separate documents (apply edits)"),
+                    ("combined_split", "One combined PDF (auto-split)"),
+                    ("combined", "One combined PDF (single file)"),
+                ],
+                help="Choose whether organized pages stay as separate documents or are merged into one combined PDF before recognition."),
             Opt("docpacker.include_unassigned", False, "Also put unrecognised files at the end of the package", "bool",
                 section="Package"),
             Opt("docpacker.output_subfolder", "", "Sub-folder for each package", "str", section="Package",
@@ -179,10 +192,17 @@ class DocPacker(Tool):
 
     # ------------------------------------------------------------------ build
     def build(self, parent: ttk.Frame) -> None:
+        self._init_state()
+        self._build_toolbar(parent)
+        self._build_candidate_section(parent)
+        self._build_bottom_bar(parent)
+        self._build_workspace(parent)
+
+    def _init_state(self) -> None:
         self.entries: dict[str, Entry] = {}
         self._types: list[DocType] = []
         self._load_types()
-        self.settings.subscribe("docpacker.doctypes", lambda k, v: self._types_changed())
+        self.settings.subscribe("docpacker.doctypes", lambda _k, _v: self._types_changed())
         self.name_var, self.join_var = tk.StringVar(), tk.StringVar()
         self.nat_var = tk.StringVar()
         self.visa_rem_var = tk.StringVar(value="Visa: —")
@@ -194,9 +214,13 @@ class DocPacker(Tool):
         self._wa_split: list[str] = []                          # files to open the split view for once they are read
         self._wa_sources: dict[str, str] = {}                   # path -> "from Ahmed, 14 Jan 10:02"
         self._import_dirs: dict[str, bool] = {}                 # folder files were imported from -> look in sub-folders too
+        self._stage_dirs: set[str] = set()                      # temp dirs created by Page Organizer / PDF Desk handoff
+        self._loaded_sources: set[str] = set()                  # original source paths already processed
+        self._force_split_paths: set[str] = set()               # staged combined PDFs that should auto-split after read
+        self._organizer_dialog = None
         try:
             wa.purge_old(max(1, self.settings.get_int("docpacker.wa_keep_days", 3)))
-        except Exception:                                       # a stuck folder must not stop the tool
+        except (OSError, RuntimeError, ValueError):             # a stuck folder must not stop the tool
             _log.debug("ignored error", exc_info=True)
         self.status_var = tk.StringVar(value="Add the person's files (use Add files / Add folder).")
         self.ai_note_var = tk.StringVar(value="")
@@ -205,20 +229,25 @@ class DocPacker(Tool):
         self._ai_warned: set = set()
         self.last_output = ""
 
-        # -- toolbar (actions, grouped) ------------------------------------------------------------
+    def _build_toolbar(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x")
-        for text, cmd, tip in (("▶ Process folder now", self.process_folder, "Load all documents from your configured Input folder"),
-                               ("Add files…", self.pick_files, "Add the person's documents"),
-                               ("Add folder…", self.pick_folder, "Add every document in a folder"),
-                               ("💬 WhatsApp ZIP…", self.open_whatsapp, "Take documents (and the name / phone) from a WhatsApp export")):
+        for text, cmd, tip in (
+            ("▶ Process folder now", self.process_folder, "Load all documents from your configured Input folder"),
+            ("Add files…", self.pick_files, "Add the person's documents"),
+            ("Add folder…", self.pick_folder, "Add every document in a folder"),
+            ("💬 WhatsApp ZIP…", self.open_whatsapp, "Take documents (and the name / phone) from a WhatsApp export"),
+            ("📄 Organize pages…", self.open_organizer, "Open PDF Desk Page Organizer to combine, rearrange, rotate or delete pages (Ctrl+Shift+P)"),
+        ):
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side="left", padx=(0, 3))
             Tooltip(b, tip)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=5, pady=2)
-        for text, cmd, tip in (("✨ Fill fields", self.autofill_cover, "Fill the empty boxes from the documents"),
-                               ("👤 Candidate info", self.show_candidate_info, "Show this candidate's row from your sheet"),
-                               ("Re-check", self.recheck, "Run all checks again")):
+        for text, cmd, tip in (
+            ("✨ Fill fields", self.autofill_cover, "Fill the empty boxes from the documents"),
+            ("👤 Candidate info", self.show_candidate_info, "Show this candidate's row from your sheet"),
+            ("Re-check", self.recheck, "Run all checks again"),
+        ):
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side="left", padx=(0, 3))
             Tooltip(b, tip)
@@ -226,17 +255,18 @@ class DocPacker(Tool):
         clr.pack(side="right")
         Tooltip(clr, "Empty the list and all boxes, and delete the files of the imported folder")
 
-        # -- the candidate's boxes (name, joining date, phone + your custom fields) ---------
+    def _build_candidate_section(self, parent: ttk.Frame) -> None:
         self.custom_vars: dict[str, tk.StringVar] = {}
         self.custom_host = ttk.LabelFrame(parent, text="Candidate", padding=(8, 3, 8, 4))
         self.custom_host.pack(fill="x", pady=(4, 0))
         self._build_custom()
         self._refresh_visa_remaining()
-        self.settings.subscribe("docpacker.custom_fields", lambda k, v: self._build_custom())
-        self.settings.subscribe("docpacker.visa_days", lambda k, v: self._refresh_visa_remaining())
+        self.settings.subscribe("docpacker.custom_fields", lambda _k, _v: self._build_custom())
+        self.settings.subscribe("docpacker.visa_days", lambda _k, _v: self._refresh_visa_remaining())
         for var in (self.name_var, self.join_var):
             var.trace_add("write", lambda *_: self._ctx_changed())
 
+    def _build_bottom_bar(self, parent: ttk.Frame) -> None:
         bot = ttk.Frame(parent)
         bot.pack(side="bottom", fill="x", pady=(4, 0))
         ttk.Button(bot, text="Build package  (Ctrl+B)", style="Accent.TButton", command=self.build_package).pack(side="right")
@@ -249,13 +279,20 @@ class DocPacker(Tool):
                   justify="left").pack(side="bottom", fill="x")
         ttk.Label(parent, textvariable=self.wa_note_var, style="Muted.TLabel", wraplength=680,
                   justify="left").pack(side="bottom", fill="x")
-        self.settings.subscribe("ai.", lambda k, v: self._ai_settings_changed())
+        self.settings.subscribe("ai.", lambda _k, _v: self._ai_settings_changed())
 
+    def _build_workspace(self, parent: ttk.Frame) -> None:
         paned = ttk.PanedWindow(parent, orient="horizontal")
         paned.pack(fill="both", expand=True, pady=(4, 4))
         left = ttk.Frame(paned)
         paned.add(left, weight=3)
-        # checks panel (left, collapsible & resizable) | documents list (right)
+        self._build_checks_pane(left)
+        right = ttk.Frame(paned)
+        paned.add(right, weight=2)
+        self._build_preview_pane(right)
+        self.app.theme.on_change(self._repaint_checks)
+
+    def _build_checks_pane(self, left: ttk.Frame) -> None:
         hdr = ttk.Frame(left)
         hdr.pack(fill="x")
         self._checks_open = True
@@ -271,13 +308,23 @@ class DocPacker(Tool):
         inner.add(self._checks_frame, weight=0)
         inner.add(tbl_host, weight=1)
         inner.bind("<ButtonRelease-1>", self._save_checks_width, add="+")
-        self.table = DataTable(tbl_host, [("file", "File", 115), ("type", "Document", 100), ("score", "Match", 44, "e"),
-                                          ("status", "Checks", 65), ("pages", "Pg", 32, "e")], height=8,
-                               on_select=self._selected, on_double=lambda i: self.edit_pages(i))
+        self.table = DataTable(
+            tbl_host,
+            [
+                ("file", "File", 115),
+                ("type", "Document", 100),
+                ("score", "Match", 44, "e"),
+                ("status", "Checks", 65),
+                ("pages", "Pg", 32, "e"),
+            ],
+            height=8,
+            on_select=self._selected,
+            on_double=lambda i: self.edit_pages(i),
+        )
         self.table.tag_colors(fail="err", warn="warn", ok="ok", manual="muted", busy="muted")
         self.table.pack(fill="both", expand=True)
         self.table.tree.bind("<Button-3>", self._menu, add="+")
-        self.table.tree.bind("<Delete>", lambda e: self.remove_selected())
+        self.table.tree.bind("<Delete>", lambda _e: self.remove_selected())
         self.checks = ttk.Treeview(self._checks_frame, columns=("s", "label", "detail"), show="headings", height=9)
         c_ys = ttk.Scrollbar(self._checks_frame, orient="vertical", command=self.checks.yview)
         c_xs = ttk.Scrollbar(self._checks_frame, orient="horizontal", command=self.checks.xview)
@@ -292,21 +339,35 @@ class DocPacker(Tool):
         for tag, col in (("fail", "err"), ("warn", "warn"), ("ok", "ok")):
             self.checks.tag_configure(tag, foreground=self.app.theme.p[col])
         if self._checks_width > 0:
-            parent.after(80, self._restore_checks_sash)
-        right = ttk.Frame(paned)
-        paned.add(right, weight=2)
+            init_sashes(inner, self._clamped_checks_positions, delay_ms=80)
+
+    def _build_preview_pane(self, right: ttk.Frame) -> None:
         bar = ttk.Frame(right)
         bar.pack(fill="x", pady=(0, 2))
         ttk.Button(bar, text="Pages…", command=self.edit_pages, style="Tiny.TButton").pack(side="left")
-        ttk.Button(bar, text="Split…", style="Tiny.TButton",
-                   command=lambda: self.table.selection() and self.split_dialog(self.table.selection()[0])).pack(side="left", padx=3)
+        ttk.Button(
+            bar,
+            text="Split…",
+            style="Tiny.TButton",
+            command=lambda: self.table.selection() and self.split_dialog(self.table.selection()[0]),
+        ).pack(side="left", padx=3)
         rot_hint = ttk.Label(bar, text="Rotations apply on build", style="Muted.TLabel")
         rot_hint.pack(side="right")
         Tooltip(rot_hint, "Rotate pages in the viewer; the package uses your rotation.")
         self.viewer = PageViewer(right, self.app)
         self.viewer.pack(fill="both", expand=True)
         self.viewer.on_rotate = self._rotated
-        self.app.theme.on_change(self._repaint_checks)
+
+    def _clamped_checks_positions(self, inner: ttk.PanedWindow) -> tuple[int, ...]:
+        if not self._checks_open or not self._checks_width or len(inner.panes()) < 2:
+            return ()
+        total = inner.winfo_width()
+        target = (
+            max(60, min(self._checks_width, total - 80))
+            if isinstance(total, int) and total > 140
+            else max(60, self._checks_width)
+        )
+        return (target,)
 
     def _save_checks_width(self, _ev=None, persist: bool = True) -> None:
         """Remember the current checks panel width (and optionally persist it to settings)."""
@@ -316,7 +377,7 @@ class DocPacker(Tool):
             if len(self._inner.panes()) < 2:
                 return
             pos = self._inner.sashpos(0)
-        except Exception:
+        except (tk.TclError, ValueError):
             return
         if isinstance(pos, int) and pos > 0:
             self._checks_width = pos
@@ -328,16 +389,9 @@ class DocPacker(Tool):
         if not self._checks_open or not self._checks_width or not self._inner.winfo_exists():
             return
         try:
-            if len(self._inner.panes()) < 2:
-                return
-            total = self._inner.winfo_width()
-            target = (
-                max(60, min(self._checks_width, total - 80))
-                if isinstance(total, int) and total > 140
-                else max(60, self._checks_width)
-            )
-            self._inner.sashpos(0, target)
-        except Exception:
+            for idx, pos in enumerate(self._clamped_checks_positions(self._inner)):
+                self._inner.sashpos(idx, pos)
+        except (tk.TclError, ValueError):
             pass
 
     def _toggle_checks_panel(self) -> None:
@@ -364,11 +418,7 @@ class DocPacker(Tool):
 
     FIELD_COLUMNS = 4
 
-    def _build_custom(self) -> None:
-        """One tidy grid: name, joining date, phone, then your custom fields (label above each box).
-        Typed values survive a rebuild."""
-        if not hasattr(self, "custom_host") or not self.custom_host.winfo_exists():
-            return
+    def _clear_custom_host(self) -> dict[str, str]:
         old = {k: v.get() for k, v in self.custom_vars.items()}
         if hasattr(self, "_join_fetch") and self._join_fetch is not None:
             self._join_fetch.hide(destroy=True)
@@ -379,13 +429,61 @@ class DocPacker(Tool):
         for w in self.custom_host.winfo_children():
             w.destroy()
         self.custom_vars = {}
+        return old
+
+    def _add_custom_field_cell(self, n: int, cols: int, label: str, var: tk.StringVar, ac_id: str, tip: str) -> None:
+        r, c = divmod(n, cols)
+        cell = ttk.Frame(self.custom_host)
+        cell.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=(0, 4))
+        if var is self.join_var:
+            hdr = ttk.Frame(cell)
+            hdr.pack(fill="x")
+            ttk.Label(hdr, text=label, style="Muted.TLabel").pack(side="left")
+            self._visa_rem_lbl = ttk.Label(hdr, textvariable=self.visa_rem_var, style="Muted.TLabel")
+            self._visa_rem_lbl.pack(side="right")
+            Tooltip(
+                self._visa_rem_lbl,
+                "Remaining visa days = Visa duration (Settings > Doc Packer) − days from today to expected joining date. Placeholder: {visa_remaining}",
+            )
+        else:
+            ttk.Label(cell, text=label, style="Muted.TLabel").pack(anchor="w")
+        if var is self.nat_var:
+            row_f = ttk.Frame(cell)
+            row_f.pack(fill="x")
+            e = ttk.Entry(row_f, textvariable=var)
+            e.pack(side="left", fill="x", expand=True)
+            det_btn = ttk.Button(row_f, text="🌍", width=3, style="Tiny.TButton", command=self.detect_nationality_now)
+            det_btn.pack(side="right", padx=(3, 0))
+            Tooltip(det_btn, "Detect / fetch nationality from loaded documents and candidate sheets")
+            self._nat_fetch = NationalityFetchDropdown(self.app, e, self.nat_var)
+        else:
+            e = ttk.Entry(cell, textvariable=var)
+            e.pack(fill="x")
+        if var is self.join_var:
+            self._join_fetch = DateFetchDropdown(
+                self.app,
+                e,
+                self.join_var,
+                get_visa_days=lambda: max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90)),
+            )
+        if ac_id:
+            autocomplete(e, ac_id)
+        Tooltip(e, tip)
+
+    def _build_custom(self) -> None:
+        """One tidy grid: name, joining date, phone, then your custom fields (label above each box).
+        Typed values survive a rebuild."""
+        if not hasattr(self, "custom_host") or not self.custom_host.winfo_exists():
+            return
+        old = self._clear_custom_host()
         cells: list[tuple[str, tk.StringVar, str, str]] = [        # label, variable, autocomplete id, tooltip
             ("Full name", self.name_var, "docpacker.name", "Placeholder: {name}"),
             ("Nationality", self.nat_var, "docpacker.nationality",
              "Placeholder: {nationality} • Paste text/MRZ/country to auto-fetch (Ctrl+Space), or click 🌍 to detect from documents & candidate sheet"),
             ("Joining date (DD-Mon-YYYY)", self.join_var, "",
              "Placeholder: {joining} • Paste any copied text or message with dates to auto-detect and pick from the dropdown (Ctrl+Space)"),
-            ("Phone", self.phone_var, "docpacker.phone", "Placeholder: {phone}")]
+            ("Phone", self.phone_var, "docpacker.phone", "Placeholder: {phone}"),
+        ]
         keys = custom_keys(self._custom_labels())
         for label, key in keys.items():
             var = tk.StringVar(value=old.get(label, ""))
@@ -396,39 +494,7 @@ class DocPacker(Tool):
         for c in range(self.FIELD_COLUMNS):
             self.custom_host.columnconfigure(c, weight=1 if c < cols else 0, uniform="fld" if c < cols else "")
         for n, (label, var, ac_id, tip) in enumerate(cells):
-            r, c = divmod(n, cols)
-            cell = ttk.Frame(self.custom_host)
-            cell.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=(0, 4))
-            if var is self.join_var:
-                hdr = ttk.Frame(cell)
-                hdr.pack(fill="x")
-                ttk.Label(hdr, text=label, style="Muted.TLabel").pack(side="left")
-                self._visa_rem_lbl = ttk.Label(hdr, textvariable=self.visa_rem_var, style="Muted.TLabel")
-                self._visa_rem_lbl.pack(side="right")
-                Tooltip(self._visa_rem_lbl,
-                        "Remaining visa days = Visa duration (Settings > Doc Packer) − days from today to expected joining date. Placeholder: {visa_remaining}")
-            else:
-                ttk.Label(cell, text=label, style="Muted.TLabel").pack(anchor="w")
-            if var is self.nat_var:
-                row_f = ttk.Frame(cell)
-                row_f.pack(fill="x")
-                e = ttk.Entry(row_f, textvariable=var)
-                e.pack(side="left", fill="x", expand=True)
-                det_btn = ttk.Button(row_f, text="🌍", width=3, style="Tiny.TButton", command=self.detect_nationality_now)
-                det_btn.pack(side="right", padx=(3, 0))
-                Tooltip(det_btn, "Detect / fetch nationality from loaded documents and candidate sheets")
-                self._nat_fetch = NationalityFetchDropdown(self.app, e, self.nat_var)
-            else:
-                e = ttk.Entry(cell, textvariable=var)
-                e.pack(fill="x")
-            if var is self.join_var:
-                self._join_fetch = DateFetchDropdown(
-                    self.app, e, self.join_var,
-                    get_visa_days=lambda: max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90)),
-                )
-            if ac_id:
-                autocomplete(e, ac_id)
-            Tooltip(e, tip)
+            self._add_custom_field_cell(n, cols, label, var, ac_id, tip)
         self._refresh_visa_remaining()
         if not getattr(self, "_phone_traced", False):
             self._phone_traced = True
@@ -436,8 +502,12 @@ class DocPacker(Tool):
             self.nat_var.trace_add("write", lambda *_: (self._ai_prune(), self._wa_prune()))
         if keys:
             rows = (len(cells) + cols - 1) // cols
-            ttk.Button(self.custom_host, text="Fields…", style="Tiny.TButton",
-                       command=lambda: self.app.open_settings(self.id)).grid(row=rows, column=cols - 1, sticky="e")
+            ttk.Button(
+                self.custom_host,
+                text="Fields…",
+                style="Tiny.TButton",
+                command=lambda: self.app.open_settings(self.id),
+            ).grid(row=rows, column=cols - 1, sticky="e")
 
     def visa_remaining(self, today: dt.date | None = None) -> tuple[int | None, int | None]:
         """Return `(remaining_visa_days, days_until_joining)` using `docpacker.visa_days` (default 90)."""
@@ -487,7 +557,7 @@ class DocPacker(Tool):
         for d in self.get("doctypes") or []:
             try:
                 out.append(DocType.from_dict(d))
-            except Exception as exc:
+            except (ValueError, TypeError, KeyError) as exc:
                 self.log(f"Skipped a broken document type: {exc}", "warn")
         self._types = out
 
@@ -523,8 +593,7 @@ class DocPacker(Tool):
         """An AI answer arrived: re-check everything once (answers are cached, so this is cheap)."""
         if not self.built:
             return
-        if self._ai_after:
-            self.frame.after_cancel(self._ai_after)
+        safe_after_cancel(self.frame, self._ai_after)
         self._ai_after = self.frame.after(250, lambda: self.recheck(reassign=True))
 
     def _ai_settings_changed(self) -> None:
@@ -536,8 +605,7 @@ class DocPacker(Tool):
         self._refresh_visa_remaining()
         self._ai_prune()
         self._wa_prune()
-        if getattr(self, "_after", None):
-            self.frame.after_cancel(self._after)
+        safe_after_cancel(self.frame, getattr(self, "_after", None))
         self._after = self.frame.after(500, lambda: self.recheck())
 
     # ------------------------------------------------------------------ AI-filled cover boxes
@@ -637,126 +705,53 @@ class DocPacker(Tool):
 
     def autofill_cover(self, auto: bool = False) -> None:
         """Fill EMPTY cover boxes from the documents (name, custom fields) - modes: Settings > AI > cover values."""
-        ai = self.ai_ctx()
-        mode = ai.mode("cover")
-        if not ai.enabled or mode == "rules":
-            if not auto:
-                info_box(self.frame, "AI filling is off. Turn on Settings > AI and set 'Cover-page values' to "
-                                     "something other than 'Rules only'.")
-            return
-        docs = []
-        for e in self.entries.values():
-            if e.info is None or e.info.error or e.dtype == EXCLUDED or e.is_part or not e.info.text.strip():
-                continue
-            t = self._type(e.dtype)
-            docs.append((t.name if t else e.name, e.info.text, bool(looks_like_passport(e.info.text))))
-        if not docs:
-            if not auto:
-                info_box(self.frame, "Add the person's documents first.")
-            return
-        asks: list[FieldAsk] = []
-        if not self.name_var.get().strip():
-            asks.append(FieldAsk("name", "Full name of the applicant (the person the documents are about)"))
-        nat_var = getattr(self, "nat_var", None)
-        if nat_var is not None and not nat_var.get().strip():
-            asks.append(FieldAsk("nationality", "Nationality of the applicant (canonical demonym, e.g. Indian, Pakistani)"))
-        for label, key in custom_keys(self._custom_labels()).items():
-            var = self.custom_vars.get(label)
-            if var is not None and not var.get().strip():
-                asks.append(FieldAsk(key, label))
-        if not asks:
-            if not auto:
-                info_box(self.frame, "All cover boxes already have a value - nothing to fill.")
-            return
-        nat_det = detect_nationality_from_documents(
-            docs,
-            name=self.name_var.get().strip(),
-            passport_no=self._passport_no_hint(),
-            sheet_sources=self.candidate_sheet_sources(),
-        )
-        rules_values = {
-            "name": self._folder_name_guess(next(iter(self.entries), "")),
-            "nationality": nat_det["nationality"],
-        }
-        require = self.settings.get_bool("ai.require_grounding", True)
-        pairs = [(n, t) for n, t, _pp in sorted(docs, key=lambda d: not d[2])]        # passports first
-
-        def work(job):
-            return aidocs.fill_cover(ai, pairs, asks, rules_values, require)
-
-        self.status_var.set("✨ The AI is reading the documents to fill the cover boxes…")
-        self.app.jobs.submit(work, "AI: filling the cover form", tool=self.id, on_done=lambda r: self._cover_filled(r, auto),
-                             on_error=lambda m: self.log(f"AI fill failed: {m}", "error"), serial_key="docpacker.ai")
+        _H.run_autofill_cover(self, auto=auto)
 
     def _cover_filled(self, res, auto: bool) -> None:
-        for err in res.errors:
-            self.log(err, "warn")
-        filled = []
-        for key, value in res.values.items():
-            var = self._var_for(key)
-            if var is None or var.get().strip():                       # typed meanwhile: yours wins
-                continue
-            if res.sources.get(key) == "ai":
-                self.ai_filled[key] = value
-            var.set(value)
-            filled.append(key)
-            self.log(f"{key} filled by {'the AI' if res.sources.get(key) == 'ai' else 'the rules'}: {value}", "info")
-        self._ai_note()
-        self._refresh_summary()
-        if not filled and not auto:
-            info_box(self.frame, "Nothing could be filled: the documents do not show these values clearly enough.")
+        _H.apply_cover_filled(self, res, auto)
 
     # ------------------------------------------------------------------ adding files
     def accept_files(self, paths: list[str]) -> None:
         return                      # drag & drop is disabled in DocPacker
 
     def pick_files(self) -> None:
-        exts = " ".join(f"*{e}" for e in supported_extensions())
-        paths = filedialog.askopenfilenames(title="Add documents", initialdir=self.input_dir(),
-                                            filetypes=[("Documents & images", exts), ("All", "*.*")])
-        if paths:
-            self.add_paths(list(paths))
+        self.pick_files_into(
+            supported_extensions(),
+            lambda paths: self.add_paths(paths, organize=None),
+            title="Add documents",
+            type_label="Documents & images",
+            file_dialog=filedialog,
+        )
 
     def process_folder(self) -> None:
         """Load and recognise all supported documents (and WhatsApp ZIPs) from the configured Input folder."""
-        folder_str = str(self.get("input_folder") or "").strip()
-        if not folder_str or not Path(folder_str).is_dir():
-            if not confirm(self.frame, "No existing input folder is set yet.\n\nChoose an input folder now?"):
-                return
-            chosen = filedialog.askdirectory(title="Choose Doc Packer input folder", initialdir=self.input_dir())
-            if not chosen:
-                return
-            self.put("input_folder", chosen)
-            folder_str = chosen
-        folder = Path(folder_str)
-        supported = set(supported_extensions())
-        it = folder.rglob("*") if self.get("recursive") else folder.glob("*")
-        docs: list[str] = []
-        zips: list[str] = []
-        for f in sorted(it):
-            if not f.is_file() or f.name.startswith(("~$", ".")):
-                continue
-            suf = f.suffix.lower()
-            if suf == ".zip":
-                zips.append(str(f))
-            elif suf in supported:
-                docs.append(str(f))
-        if not docs and not zips:
-            info_box(self.frame, f"No supported documents found in “{folder.name}”.")
-            return
-        fresh_docs = [f for f in docs if f not in self.entries]
-        if not fresh_docs and not zips:
-            self.app.notify(f"All files in {folder.name} are already loaded.", "info")
-            return
-        self.log(f"Processing input folder: {folder}", "info")
-        self.add_paths([str(folder), *zips])
+        _H.run_process_folder(self)
 
     def pick_folder(self) -> None:
         folder = filedialog.askdirectory(title="Folder with the person's documents", initialdir=self.input_dir())
         if folder:
-            self.add_paths([folder])
+            self.add_paths([folder], organize=None)
 
-    def add_paths(self, paths: list[str], presets: dict[str, str | None] | None = None) -> None:
+    def open_organizer(
+        self,
+        paths: list[str] | None = None,
+        *,
+        passthrough: list[str] | None = None,
+        presets: dict[str, str | None] | None = None,
+        import_roots: list[str] | None = None,
+    ) -> None:
+        _H.open_page_organizer(self, paths, passthrough=passthrough, presets=presets, import_roots=import_roots)
+
+    def receive_from_pdf_desk(self, specs: list, sources: dict[str, int]) -> None:
+        _H.receive_pages_from_pdf_desk(self, specs, sources)
+
+    def add_paths(
+        self,
+        paths: list[str],
+        presets: dict[str, str | None] | None = None,
+        *,
+        organize: bool | None = False,
+    ) -> None:
         zips = [str(p) for p in paths if str(p).lower().endswith(".zip") and Path(p).is_file()]
         if zips:                                                # a WhatsApp export (or any ZIP of documents)
             self.open_whatsapp(zips)
@@ -764,7 +759,6 @@ class DocPacker(Tool):
         supported = set(supported_extensions())
         files: list[str] = []
         for p in map(Path, paths):
-            self._remember_import_dir(p)
             if p.is_dir():
                 it = p.rglob("*") if self.get("recursive") else p.glob("*")
                 files.extend(
@@ -773,13 +767,50 @@ class DocPacker(Tool):
                 )
             elif p.is_file():
                 files.append(str(p))
+        files = [f for f in dict.fromkeys(files) if f not in self.entries and f not in self._loaded_sources]
+        if not files:
+            return
+        want_org = bool(self.get("pre_organize")) if organize is None else bool(organize)
+        if want_org:
+            visual_exts = set(ORGANIZER_PICK_EXTS)
+            visual = [f for f in files if Path(f).suffix.lower() in visual_exts]
+            passthrough = [f for f in files if Path(f).suffix.lower() not in visual_exts]
+            if visual:
+                self.open_organizer(
+                    paths=visual,
+                    passthrough=passthrough,
+                    presets=presets,
+                    import_roots=list(paths),
+                )
+                return
+        self._ingest_files(files, presets=presets, import_roots=list(paths))
+
+    def _ingest_files(
+        self,
+        files: list[str],
+        presets: dict[str, str | None] | None = None,
+        *,
+        import_roots: list[str] | None = None,
+        force_auto_split: bool = False,
+        name_hint_path: str = "",
+        loaded_sources: list[str] | None = None,
+    ) -> None:
+        for p in map(Path, files if import_roots is None else import_roots):
+            self._remember_import_dir(p)
         files = [f for f in dict.fromkeys(files) if f not in self.entries]
         if not files:
             return
-        if not self.name_var.get().strip() and str(Path(files[0]).parent) not in self._wa_dirs:   # a folder named after the person is a good guess
-            guess = self._folder_name_guess(files[0])
+        for src in (loaded_sources if loaded_sources is not None else files):
+            self._loaded_sources.add(src)
+        hint_path = name_hint_path or files[0]
+        hint_parent = str(Path(hint_path).parent)
+        if not self.name_var.get().strip() and hint_parent not in self._wa_dirs and hint_parent not in self._stage_dirs:
+            guess = self._folder_name_guess(hint_path)
             if guess:
                 self.name_var.set(guess)
+        if force_auto_split:
+            for f in files:
+                self._force_split_paths.add(f)
         for f in files:
             self.entries[f] = Entry(f)
             tid = (presets or {}).get(f)
@@ -792,7 +823,7 @@ class DocPacker(Tool):
 
         ai0, types0 = self.ai_ctx(), list(self._types)
         thr0 = self.settings.get_int("match.fuzzy_threshold", 80) / 100
-        want_split = bool(self.get("auto_split"))
+        want_split = bool(self.get("auto_split")) or force_auto_split
 
         def work(job):
             out = []
@@ -827,15 +858,19 @@ class DocPacker(Tool):
             batch.append(e)
         self._recognise_batch(batch)
         self._dedupe_notice()
-        if self.get("auto_split"):
-            thr = self.settings.get_int("match.fuzzy_threshold", 80) / 100
-            ai = self.ai_ctx()
-            for path, _info in results or []:
-                e = self.entries.get(path)
-                groups = detect_groups(self._types, e.full or e.info, thr, ai, blocking=False) if e and e.info and e.auto else []
-                if groups:
-                    self.split_entry(e, [(None, pages) for _tid, pages in groups])
-                    self.log(f"{e.name}: split into {len(groups)} documents", "info")
+        auto_split = bool(self.get("auto_split"))
+        thr = self.settings.get_int("match.fuzzy_threshold", 80) / 100
+        ai = self.ai_ctx()
+        for path, _info in results or []:
+            forced = path in self._force_split_paths
+            self._force_split_paths.discard(path)
+            if not (auto_split or forced):
+                continue
+            e = self.entries.get(path)
+            groups = detect_groups(self._types, e.full or e.info, thr, ai, blocking=False) if e and e.info and e.auto else []
+            if groups:
+                self.split_entry(e, [(None, pages) for _tid, pages in groups])
+                self.log(f"{e.name}: split into {len(groups)} documents", "info")
         self.recheck()
         if self.settings.get_bool("docpacker.detect_nationality", True) and not self.nat_var.get().strip():
             self.detect_nationality_now(auto=True)
@@ -1202,6 +1237,8 @@ class DocPacker(Tool):
         ids = self.table.selection()
         for i in ids:
             self.entries.pop(i, None)
+            self._loaded_sources.discard(i)
+            self._force_split_paths.discard(i)
         self.table.remove(ids)
         self.viewer.clear()
         self.recheck()
@@ -1210,7 +1247,9 @@ class DocPacker(Tool):
     def _remember_import_dir(self, p: Path) -> None:
         folder = p if p.is_dir() else p.parent
         key = str(folder)
-        if key in self._wa_dirs:                                # unzipped WhatsApp folders are cleaned separately
+        if key in self._wa_dirs or key in self._stage_dirs:     # unzipped WhatsApp / organizer staging dirs are cleaned separately
+            return
+        if any(Path(d) == folder or Path(d) in folder.parents for d in self._stage_dirs):
             return
         self._import_dirs[key] = self._import_dirs.get(key, False) or (p.is_dir() and bool(self.get("recursive")))
 
@@ -1269,90 +1308,31 @@ class DocPacker(Tool):
         self.wa_note_var.set("")
 
     def clear(self) -> None:
-        files, skipped = self._files_to_delete()
-        has_fields = any(v.get().strip() for v in (self.name_var, self.nat_var, self.join_var, self.phone_var,
-                                                   *self.custom_vars.values()))
-        if not (self.entries or files or has_fields):
-            return
-        msg = "Clear the list and all the boxes?"
-        if files:
+        _H.run_clear(self)
+
+    def _stage_cleanup(self) -> None:
+        """Close any open Page Organizer window and remove temporary staging folders."""
+        dlg = getattr(self, "_organizer_dialog", None)
+        if dlg is not None:
             try:
-                import send2trash  # noqa: F401
-                how = "moved to the Recycle Bin"
-            except ImportError:
-                how = "DELETED FOR GOOD (cannot be undone - install 'send2trash' to use the Recycle Bin instead)"
-            folders = "\n".join(f"   • {d}" for d, _ in self._import_dirs.items() if not self._unsafe_folder(Path(d)))
-            msg += (f"\n\n{len(files)} file(s) in the folder(s) the documents came from will be {how}:\n{folders}\n\n"
-                    "This includes files that were not added to the list.")
-        if skipped:
-            msg += "\n\nNot touched (too important to wipe): " + ", ".join(skipped)
-        if not confirm(self.frame, msg):
+                dlg.close(cleanup_merges=True)
+            except (tk.TclError, RuntimeError):
+                pass
+            self._organizer_dialog = None
+        dirs = getattr(self, "_stage_dirs", None)
+        if not dirs:
             return
-        self.viewer.clear()                                     # let go of the files before deleting them
-        try:
-            self.app.renderer.clear()
-        except Exception:
-            _log.debug("ignored error", exc_info=True)
-        self.entries.clear()
-        self.table.clear()
-        self.checks.delete(*self.checks.get_children())
-        self._reset_fields()
-        self._wa_sources.clear()
-        self._wa_split.clear()
-        self._wa_cleanup()
-        self._import_dirs.clear()
-        self.last_output = ""
-        self._refresh_summary()
-        failed, trashed = [], 0
-        for f in files:
-            try:
-                trashed += self._recycle(f)
-            except Exception as exc:
-                failed.append(f"{f.name} ({exc})")
-        if files:
-            self.log(f"Cleared: {len(files) - len(failed)} file(s) removed from the imported folder(s)", "info")
-        if failed:
-            error(self.frame, f"{len(failed)} file(s) could not be deleted (open in another program?):\n"
-                  + "\n".join(failed[:8]) + (" …" if len(failed) > 8 else ""))
+        import shutil
+        for d in list(dirs):
+            shutil.rmtree(d, ignore_errors=True)
+        dirs.clear()
 
     def on_close(self) -> None:
         self._wa_cleanup()                                 # unzipped WhatsApp chats are private: never leave them behind
+        self._stage_cleanup()
 
     def edit_pages(self, iid: str | None = None) -> None:
-        ids = self.table.selection()
-        iid = iid or (ids[0] if ids else "")
-        e = self.entries.get(iid)
-        if e is None or e.busy:
-            return
-        try:
-            total = self.app.renderer.page_count(e.path)
-        except Exception as exc:
-            error(self.frame, f"Cannot open the pages: {exc}")
-            return
-        top, body = modal(self.frame, f"Pages of {e.name}", 860, 600)
-        ttk.Label(body, text="Click to select, drag to reorder, ⟳ rotate, 🗑 remove a page from the package.",
-                  style="Muted.TLabel").pack(anchor="w")
-        grid = ThumbGrid(body, self.app)
-        grid.pack(fill="both", expand=True, pady=6)
-        kept = e.pages if e.pages is not None else list(range(total))
-        fix = e.info.fix if e.info and e.info.kind == "image" else None
-        grid.set_items([ThumbItem(e.path, p, e.rot.get(p, 0), fix, label=f"page {p + 1}") for p in kept])
-
-        def apply() -> None:
-            order = [it.page for it in grid.items]
-            e.pages = None if order == list(range(total)) else order
-            e.rot = {it.page: it.rotation for it in grid.items if it.rotation}
-            top.destroy()
-            self._refresh_row(e)
-            if self.table.selection() and self.table.selection()[0] == e.key:
-                self._selected([e.key])
-
-        row = ttk.Frame(body)
-        row.pack(fill="x")
-        ttk.Button(row, text="Reset", command=lambda: grid.set_items(
-            [ThumbItem(e.path, p, 0, fix, label=f"page {p + 1}") for p in range(total)])).pack(side="left")
-        ttk.Button(row, text="Apply", style="Accent.TButton", command=apply).pack(side="right")
-        ttk.Button(row, text="Cancel", command=top.destroy).pack(side="right", padx=6)
+        _H.run_edit_pages(self, iid)
 
     # ------------------------------------------------------------------ one file, several documents
     def _drop_parts(self, path: str) -> None:
@@ -1395,126 +1375,9 @@ class DocPacker(Tool):
         self.recheck()
 
     def split_dialog(self, iid: str) -> None:
-        sel = self.entries.get(iid)
-        root = self.entries.get(sel.path) if sel else None
-        if root is None or root.busy or root.info is None or root.info.error:
-            info_box(self.frame, "Select a file that was read successfully.")
-            return
-        base = root.full or root.info
-        total = base.pages or len(base.page_texts) or 1
-        thr = self.settings.get_int("match.fuzzy_threshold", 80) / 100
-        AUTO, SKIP = "(recognise automatically)", "(exclude from the package)"
-        by_name = {t.name: t.id for t in self._types}
-        names = list(by_name) + [AUTO, SKIP]
-
-        def label_of(tid: str | None) -> str:
-            t = self._type(tid or "")
-            return t.name if t else SKIP if tid == EXCLUDED else AUTO
-
-        top, body = modal(self.frame, f"One file, several documents - {root.name}", 660, 460)
-        ttk.Label(body, wraplength=620, style="Muted.TLabel",
-                  text=f"This file has {total} page(s). Add one row per document: its type and its pages (e.g. 1-2, 5). "
-                       "Pages left out of every row are not put in the package.").pack(anchor="w")
-        host = ttk.Frame(body)
-        host.pack(fill="both", expand=True, pady=8)
-        rows: list[tuple[tk.StringVar, tk.StringVar, ttk.Frame]] = []
-
-        def add_row(type_label: str = AUTO, pages: str = "") -> None:
-            fr = ttk.Frame(host)
-            fr.pack(fill="x", pady=2)
-            tv, pv = tk.StringVar(value=type_label), tk.StringVar(value=pages)
-            ttk.Combobox(fr, textvariable=tv, values=names, state="readonly", width=34).pack(side="left")
-            ttk.Label(fr, text="pages").pack(side="left", padx=(10, 4))
-            ttk.Entry(fr, textvariable=pv, width=16).pack(side="left")
-            item = (tv, pv, fr)
-            ttk.Button(fr, text="✕", width=3, style="Tiny.TButton",
-                       command=lambda: (rows.remove(item), fr.destroy())).pack(side="left", padx=6)
-            rows.append(item)
-
-        def fill(groups: list[tuple[str | None, list[int]]]) -> None:
-            for _tv, _pv, fr in rows:
-                fr.destroy()
-            rows.clear()
-            for tid, pages in groups:
-                add_row(label_of(tid), format_page_ranges(pages))
-
-        def current() -> list[tuple[str | None, list[int]]]:
-            parts = [x for x in self.entries.values() if x.path == root.path and x.pages is not None]
-            return [(x.dtype, x.pages or []) for x in parts] if root.full is not None else [(root.dtype, list(range(total)))]
-
-        def show_suggestion(groups) -> None:
-            if not top.winfo_exists():
-                return
-            if groups:
-                fill(groups)
-            else:
-                info_box(top, "The pages all look like one document. Add the rows yourself.")
-
-        def suggest() -> None:
-            ai = self.ai_ctx()
-            if ai.mode("doctype") == "rules":
-                show_suggestion(detect_groups(self._types, base, thr))
-                return
-            types_now = list(self._types)
-            self.app.jobs.submit(lambda job: detect_groups(types_now, base, thr, ai, blocking=True),
-                                 "AI: looking at the pages", tool=self.id, on_done=show_suggestion,
-                                 on_error=lambda m: self.log(f"Suggestion failed: {m}", "error"), serial_key="docpacker.ai")
-
-        def free_pages() -> str:
-            used: set[int] = set()
-            for _tv, pv, _fr in rows:
-                try:
-                    used |= set(parse_page_ranges(pv.get(), total))
-                except ValueError:
-                    pass
-            return format_page_ranges([p for p in range(total) if p not in used])
-
-        def apply() -> None:
-            groups: list[tuple[str | None, list[int]]] = []
-            for tv, pv, _fr in rows:
-                text = pv.get().strip()
-                if not text:
-                    continue
-                try:
-                    pages = parse_page_ranges(text, total)
-                except ValueError as exc:
-                    error(top, str(exc))
-                    return
-                if not pages:
-                    error(top, f"'{text}' has no page in this file ({total} pages).")
-                    return
-                lab = tv.get()
-                groups.append((EXCLUDED if lab == SKIP else by_name.get(lab), pages))
-            if not groups:
-                error(top, "Give at least one document its pages.")
-                return
-            top.destroy()
-            if len(groups) == 1 and sorted(groups[0][1]) == list(range(total)):      # not a split after all
-                self.unsplit(root.path)
-                self.assign([root.key], groups[0][0] or UNASSIGNED)
-            else:
-                self.split_entry(root, groups)
-                self.recheck()
-
-        fill(current())
-        bar = ttk.Frame(body)
-        bar.pack(fill="x")
-        ttk.Button(bar, text="Add document", command=lambda: add_row(AUTO, free_pages())).pack(side="left")
-        ttk.Button(bar, text="Suggest from page contents", command=suggest).pack(side="left", padx=6)
-        ttk.Button(bar, text="Apply", style="Accent.TButton", command=apply).pack(side="right")
-        ttk.Button(bar, text="Cancel", command=top.destroy).pack(side="right", padx=6)
+        _H.open_split_dialog(self, iid)
 
     # ------------------------------------------------------------------ candidate info pop-up
-    def candidate_sheet_sources(self) -> list[SheetSource]:
-        """Return configured candidate sheets for DocPacker (falling back to Candidate Lookup if empty)."""
-        return resolve_tool_sheet_sources(
-            self.settings,
-            "docpacker",
-            col_key="info_name_column",
-            own_label="DocPacker sheet",
-            fallback_chain=[("candidate_lookup", "info_name_column", "Candidate Lookup sheet")],
-        )
-
     def show_candidate_info(self) -> None:
         """One click: a pop-up with the candidate's row from the configured sheet(s)."""
         name = self.name_var.get().strip()
@@ -1577,86 +1440,7 @@ class DocPacker(Tool):
         return tidy_filename(stem) or "package"
 
     def build_package(self) -> None:
-        pairs = self.ordered_pieces()
-        if not pairs:
-            info_box(self.frame, "There is nothing to put in the package yet.")
-            return
-        issues = []
-        if self._missing():
-            issues.append("missing: " + ", ".join(t.name for t in self._missing()))
-        if self._problems():
-            issues.append(f"{self._problems()} file(s) failed their checks")
-        if issues and not confirm(self.frame, "The package has problems (" + "; ".join(issues) + ").\n\nBuild it anyway?"):
-            return
-        if self.get("ai_confirm_build"):
-            ai_docs = [e.name for e, _p in pairs if e.auto and e.src == "ai"]
-            if ai_docs or self.ai_filled:
-                lines = []
-                if ai_docs:
-                    lines.append(f"{len(ai_docs)} document(s) were recognised by the AI (marked ✨): " + ", ".join(ai_docs[:6])
-                                 + (" …" if len(ai_docs) > 6 else ""))
-                if self.ai_filled:
-                    lines.append("Values filled by the AI: " + ", ".join(f"{k} = {v}" for k, v in self.ai_filled.items()))
-                if not confirm(self.frame, "\n\n".join(lines) + "\n\nHave you checked them? (Assign a type by hand or edit "
-                                           "a box to confirm it yourself.)\n\nBuild the package now?"):
-                    return
-        vals = self.values()
-        base = Path(self.get("output_folder") or Path(pairs[0][0].path).parent)
-        folder = base / render_folder(self.get("output_subfolder") or "", {**vals, "name": vals["name"] or "package"})
-        out = folder / f"{self._package_name(vals)}.pdf"
-        if out.exists():
-            n = 2
-            while (folder / f"{out.stem} ({n}).pdf").exists():
-                n += 1
-            out = folder / f"{out.stem} ({n}).pdf"
-        opts = AssembleOptions(page_size=self.get("page_size"), bookmarks=self.get("bookmarks"),
-                               page_numbers=self.get("page_numbers"), watermark=self.get("watermark"),
-                               cover_pages=1 if self.get("cover") else 0,
-                               metadata={"title": self._package_name(vals), "author": vals["name"],
-                                         "creator": "Utils Hub"},
-                               libreoffice_cmd=self.settings.get("ocr.libreoffice_cmd"))
-        pieces = [p for _e, p in pairs]
-        names = [e for e, _p in pairs]
-        level, target = self.get("compression"), int(self.get("max_mb") * 1024 * 1024)
-        report = self.report_text()
-        missing = [t.name for t in self._missing()]
-        rows = [(self._type(e.dtype).name if self._type(e.dtype) else e.name, e.worst()) for e in names]
-        write_report = self.get("write_report")
-        cover_vals = {**vals, "name": vals["name"] or "unnamed", "count": str(len(rows))}
-        cover_cfg = dict(title=self.get("cover_title"), lines=list(self.get("cover_lines") or []),
-                         checklist=self.get("cover_checklist"), refs=self.get("cover_page_refs"),
-                         missing=self.get("cover_missing"))
-        parts_tpl, parts_name = self.get("parts_folder") or "", self.get("parts_name") or "{doctype}"
-        part_jobs = [(i, rows[i][0], Path(e.path).stem, p) for i, (e, p) in enumerate(pairs)] if parts_tpl else []
-        record = {**vals, "documents": "; ".join(r[0] for r in rows), "missing": "; ".join(missing),
-                  "failed_files": self._problems()}
-
-        def cover(doc, starts) -> None:
-            if not opts.cover_pages or not len(doc):
-                return
-            draw_cover(doc[0], cover_vals, cover_cfg, rows, starts, missing)
-
-        def work(job):
-            folder.mkdir(parents=True, exist_ok=True)
-            res = assemble(pieces, out, opts, before_save=cover,
-                           progress=lambda n, t, name: job.progress(n, t, name))
-            if level or target:
-                res.size = compress_at_least(res.path, level, target)
-            if write_report:
-                Path(str(out)[:-4] + "_report.txt").write_text(report, encoding="utf-8")
-            if part_jobs:
-                pdir = base / render_folder(parts_tpl, {**vals, "name": vals["name"] or "package"})
-                single = AssembleOptions(page_size=opts.page_size, bookmarks=False, libreoffice_cmd=opts.libreoffice_cmd)
-                for i, doctype, stem, piece in part_jobs:
-                    fname = tidy_filename(render(parts_name, {**vals, "doctype": doctype, "file": stem, "n": str(i + 1)}))
-                    dest = resolve_target(pdir, fname or doctype, ".pdf", "number")
-                    pdir.mkdir(parents=True, exist_ok=True)
-                    assemble([piece], dest, single)
-            return res
-
-        self.app.jobs.submit(work, "Building package", tool=self.id, on_done=lambda res: self._built(res, record),
-                             on_error=lambda m: error(self.frame, f"Could not build the package:\n{m}"),
-                             serial_key="docpacker.build")
+        _H.run_build_package(self)
 
     def _built(self, res, record: dict | None = None) -> None:
         self.last_output = res.path
@@ -1706,24 +1490,19 @@ class DocPacker(Tool):
         return "\n".join(lines)
 
     def show_report(self) -> None:
-        top, body = modal(self.frame, "Package report", 720, 560)
-        txt = tk.Text(body, wrap="word")
-        self.app.theme.style_text(txt)
-        txt.insert("1.0", self.report_text())
-        txt.configure(state="disabled")
-        txt.pack(fill="both", expand=True)
-        ttk.Button(body, text="Copy", command=lambda: (top.clipboard_clear(), top.clipboard_append(self.report_text()))).pack(
-            anchor="e", pady=6)
+        _H.show_report_dialog(self)
 
     # ------------------------------------------------------------------ app integration
     def commands(self) -> list[Command]:
         return [Command("docpacker.process_folder", "Doc Packer: process input folder now", self.process_folder, self.title, "input folder scan"),
                 Command("docpacker.add", "Doc Packer: add files", self.pick_files, self.title, "documents package"),
+                Command("docpacker.organize", "Doc Packer: organize & combine pages (PDF Desk)", self.open_organizer, self.title,
+                        "pdf desk merge reorder delete rotate pages"),
                 Command("docpacker.build", "Doc Packer: build package", self.build_package, self.title, "pdf merge"),
                 Command("docpacker.recheck", "Doc Packer: re-check all files", self.recheck, self.title)]
 
     def keys(self) -> dict:
-        return {"<Control-b>": self.build_package, "<Control-o>": self.pick_files, "<F5>": self.recheck}
+        return {"<Control-b>": self.build_package, "<Control-o>": self.pick_files, "<Control-P>": self.open_organizer, "<F5>": self.recheck}
 
     def stats(self) -> dict:
         return {"Files in package": len(self.entries) if self.built else 0}

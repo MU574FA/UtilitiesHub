@@ -1,25 +1,27 @@
 """CV comparison engine: intuitive text + visual/layout similarity between an incoming CV and stored CVs (no Tk)."""
 from __future__ import annotations
 
+import logging
 import threading
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import ocr
-from .imaging import FITZ_LOCK as _FITZ_LOCK
+from ._pdf_backend import FITZ_LOCK as _FITZ_LOCK, fitz
 from .readers import ReadOptions, read_document
 from .similarity import (
     Fingerprint,
     _sample_pages,
     file_sha1,
-    fitz,
     gray_thumb,
     hash_page,
     image_similarity,
     kind_of,
     words_of,
 )
+
+_log = logging.getLogger(__name__)
 
 _CACHE_LIMIT = 256
 _CACHE_LOCK = threading.Lock()
@@ -132,7 +134,8 @@ def _extract_text(path: Path, ocr_cfg: ocr.OcrConfig | None) -> str:
     try:
         info = read_document(path, cfg, ReadOptions(ocr=use_ocr, rotate=False, mrz=False, deskew=False))
         text = info.text or ""
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
+        _log.debug("Failed extracting CV text from %s", path, exc_info=True)
         text = ""
     _cache_put(_TEXT_CACHE, key, text)
     return text
@@ -192,7 +195,8 @@ def _visual_fingerprint(path: Path) -> Fingerprint | None:
                 page_hashes=page_hashes,
                 flat=all(flats),
             )
-    except Exception:
+    except (OSError, RuntimeError, ValueError, TypeError):
+        _log.debug("Failed computing visual fingerprint for %s", path, exc_info=True)
         fp = None
 
     _cache_put(_VISUAL_CACHE, key, fp)
@@ -207,7 +211,8 @@ def compute_visual_similarity(path_a: Path, path_b: Path) -> float | None:
         return None
     try:
         sim, _rot = image_similarity(fp_a, fp_b, rotation_invariant=True)
-    except Exception:
+    except (ValueError, RuntimeError, TypeError):
+        _log.debug("Visual similarity failed between %s and %s", path_a, path_b, exc_info=True)
         return None
     if sim is None:
         return None

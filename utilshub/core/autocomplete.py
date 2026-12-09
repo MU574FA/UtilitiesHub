@@ -547,6 +547,30 @@ class Autocomplete:
         return out
 
     # ------------------------------------------------------------------ suggestions
+    @staticmethod
+    def _dedupe_suggestions(items: list[Suggestion]) -> list[Suggestion]:
+        seen: set[tuple[bool, str]] = set()
+        uniq: list[Suggestion] = []
+        for it in items:
+            key = (it.kind == "shortcut", fold(it.text))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(it)
+        return uniq
+
+    def _suggest_window(self, pool: list[tuple[str, str, float]], start: int, token: str,
+                        hit: tuple[int, str, str] | None, opts: Options, force: bool,
+                        multiline: bool, now: datetime | None) -> list[Suggestion]:
+        q = fold(token)
+        if not force and len(q) < opts.min_chars and not hit:
+            return []
+        items: list[Suggestion] = []
+        if hit and hit[0] >= start:
+            items.append(self._shortcut_item(hit, multiline, now))
+        items.extend(self._rank(pool, q, token, opts.match, force and not q, multiline, now))
+        return self._dedupe_suggestions(items)
+
     def suggest(self, field_id: str, text: str, cursor: int | None = None, extra: Iterable[str] = (),
                 box_values: Iterable[str] = (), force: bool = False, limit: int | None = None,
                 multiline: bool = False, now: datetime | None = None) -> Result | None:
@@ -557,38 +581,24 @@ class Autocomplete:
         opts, d, cfg = self.options(), self.definition(field_id), self.config(field_id)
         cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
         limit = limit or opts.max_items
-        extra, box_values = list(extra), list(box_values)
 
         hit = self._shortcut_at(cfg, d, text, cursor)
-        pool = self._pool(field_id, cfg, extra, box_values)
+        pool = self._pool(field_id, cfg, list(extra), list(box_values), opts)
         windows = locate(text, cursor, d.mode, d.separators)
         if force and not windows:
             windows = [(cursor, "")]
         for start, token in windows:
-            q = fold(token)
-            if not force and len(q) < opts.min_chars and not hit:
-                continue
-            items: list[Suggestion] = []
-            if hit and hit[0] >= start:
-                items.append(self._shortcut_item(hit, multiline, now))
-            items += self._rank(pool, q, token, opts.match, force and not q, multiline, now)
-            seen: set[str] = set()
-            uniq = []
-            for it in items:
-                key = (it.kind == "shortcut", fold(it.text))
-                if key in seen:
-                    continue
-                seen.add(key)
-                uniq.append(it)
+            uniq = self._suggest_window(pool, start, token, hit, opts, force, multiline, now)
             if uniq:
                 return Result(start, cursor, token, uniq[:limit])
         if hit and not windows:
             return Result(hit[0], cursor, text[hit[0]:cursor], [self._shortcut_item(hit, multiline, now)])
         return None
 
-    def _pool(self, field_id: str, cfg: FieldConfig, extra: list[str], box_values: list[str]) -> list[tuple[str, str, float]]:
+    def _pool(self, field_id: str, cfg: FieldConfig, extra: list[str], box_values: list[str],
+              opts: Options | None = None) -> list[tuple[str, str, float]]:
         """(text, kind, bonus) for every non-shortcut candidate; the same text appears once."""
-        opts = self.options()
+        opts = opts or self.options()
         learned = self.learned.get(field_id) if (opts.learn and cfg.learn) else []
         bonus = {fold(v): 15.0 * (1 - i / max(1, len(learned))) for i, v in enumerate(learned)}
         pool: dict[str, tuple[str, str, float]] = {}

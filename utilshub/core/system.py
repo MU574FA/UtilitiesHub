@@ -1,10 +1,13 @@
 """Operating-system helpers: open files, reveal in folder, dark-mode detection."""
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 IS_WINDOWS = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -49,7 +52,8 @@ def system_prefers_dark() -> bool:
         out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
                              capture_output=True, text=True, timeout=2)
         return "dark" in out.stdout.lower()
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ImportError, ValueError, TypeError, IndexError):
+        log.debug("Could not detect OS dark mode preference", exc_info=True)
         return False
 
 

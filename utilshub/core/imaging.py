@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import io
+import logging
 import threading
 from pathlib import Path
 
 from PIL import Image, ImageOps
+
+_log = logging.getLogger(__name__)
 
 # MuPDF is not thread safe: every module that touches PyMuPDF from a worker thread takes this lock.
 FITZ_LOCK = threading.RLock()
@@ -49,7 +52,8 @@ def has_camera_exif(path) -> bool:
         with Image.open(path) as im:
             ex = im.getexif()
             return any(ex.get(k) for k in (271, 272))        # Make / Model
-    except Exception:
+    except (OSError, ValueError, TypeError):
+        _log.debug("Could not read EXIF metadata for %s", path, exc_info=True)
         return False
 
 
@@ -82,7 +86,8 @@ def image_size(path) -> tuple[int, int]:
     try:
         with Image.open(path) as im:
             return ImageOps.exif_transpose(im).size
-    except Exception:
+    except (OSError, ValueError, TypeError):
+        _log.debug("Could not read image size for %s", path, exc_info=True)
         return (0, 0)
 
 

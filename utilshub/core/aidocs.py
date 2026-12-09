@@ -169,7 +169,7 @@ def page_image(info, page: int = 0, dpi: int = 130):
         if img is not None and rot:
             img = rotate_cw(img, rot)
         return img
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, IndexError) as exc:
         log.info("no picture for %s: %s", getattr(info, "path", "?"), exc)
         return None
 

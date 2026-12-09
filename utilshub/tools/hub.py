@@ -56,13 +56,14 @@ class HubTool(Tool):
 
     @classmethod
     def options(cls) -> list[Opt]:
-        first = cls.member_classes()[0][0].id if cls.member_classes() else cls.id
+        members = cls.member_classes()
+        first = members[0][0].id if members else cls.id
         opts: list[Opt] = [
             Opt(f"{cls.id}.last_tab", "", "Last open tab", "str"),
             Opt(f"{cls.id}.show_filebar", True, "Show the shared files bar above the tabs", "bool", section="Tabs",
                 help="Add files once, then send them to any tab of this tool with one click.", page=first),
         ]
-        for member, _ in cls.member_classes():
+        for member, _ in members:
             opts += member.options()
         return opts
 
@@ -163,7 +164,7 @@ class HubTool(Tool):
         try:
             self.nb.select(self.subs.index(sub))
         except tk.TclError:
-            pass
+            _log.debug("Ignoring TclError selecting tab %s", sub_id, exc_info=True)
         self._activate(sub)
 
     def next_tab(self, step: int = 1) -> None:

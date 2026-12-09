@@ -10,11 +10,17 @@ import csv
 import datetime as dt
 import io
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .textutil import slugify
+
+_AR_TO_EN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_BOOK_CACHE_LOCK = threading.RLock()
+_BOOK_CACHE: OrderedDict[str, tuple[tuple[int, int], "Book"]] = OrderedDict()
 
 
 class SheetError(Exception):
@@ -86,6 +92,12 @@ def cell_text(value: Any) -> str:
     return str(value)
 
 
+def digits_only(value: Any) -> str:
+    """Extract ASCII digits from a value (converting Arabic-Indic / Persian digits)."""
+    text = value if isinstance(value, str) else cell_text(value)
+    return re.sub(r"\D", "", text.translate(_AR_TO_EN_DIGITS))
+
+
 def _read_csv(path: Path) -> list[list[str]]:
     raw = path.read_bytes()
     for enc in ("utf-8-sig", "cp1256", "cp1252"):
@@ -123,6 +135,42 @@ def load_book(path: str | Path) -> Book:
     if ext == ".xls":
         raise SheetError("Old .xls files are not supported. Open it in Excel and save it as .xlsx.")
     raise SheetError(f"Unsupported spreadsheet type: {ext or '(none)'}")
+
+
+def clear_book_cache() -> None:
+    """Clear the shared cached workbooks."""
+    with _BOOK_CACHE_LOCK:
+        _BOOK_CACHE.clear()
+
+
+def load_book_cached(path: str | Path, *, max_entries: int = 16) -> Book:
+    """Load a workbook with thread-safe bounded LRU caching validated by mtime + size."""
+    p = Path(path)
+    if not p.is_file():
+        raise SheetError(f"The sheet was not found: {path}")
+    try:
+        st = p.stat()
+        key = str(p.resolve())
+    except OSError as exc:
+        raise SheetError(f"The sheet was not found: {path}") from exc
+    sig = (st.st_mtime_ns, st.st_size)
+
+    if max_entries > 0:
+        with _BOOK_CACHE_LOCK:
+            cached = _BOOK_CACHE.get(key)
+            if cached and cached[0] == sig:
+                _BOOK_CACHE.move_to_end(key)
+                return cached[1]
+
+    book = load_book(p)
+    if max_entries > 0:
+        limit = max(1, int(max_entries))
+        with _BOOK_CACHE_LOCK:
+            _BOOK_CACHE[key] = (sig, book)
+            _BOOK_CACHE.move_to_end(key)
+            while len(_BOOK_CACHE) > limit:
+                _BOOK_CACHE.popitem(last=False)
+    return book
 
 
 def write_xlsx(path: str | Path, sheets: dict[str, list[list[Any]]], header: bool = True,

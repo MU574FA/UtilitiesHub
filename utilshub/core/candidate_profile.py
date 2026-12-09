@@ -17,12 +17,24 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import candidate_lookup as CL
+from ._candidate_sources import (
+    CandidateSources,
+    ResolvedSource,
+    SheetConfig,
+    resolve_badge_folder,
+    resolve_cv_folder,
+    resolve_package_folder,
+    resolve_sheet_config,
+    resolve_sheet_configs,
+    resolve_sources,
+    resolve_visa_folder,
+    strip_template_root,
+)
 from .badges import _badge_no_score, _clean_cv_label, _name_similarity_score, transliterate_arabic
-from .candidate_lookup import _norm_passport, _score_cell_value, parse_multi_values, resolve_tool_sheet_sources
+from .candidate_lookup import norm_passport, parse_multi_values, score_cell_value
 from .fileops import transfer
 from .fuzzy import lev_ratio, prep_name
-from .settings import data_dir
-from .sheets import Book, SheetError, Table, cell_text, guess_name_column, load_book
+from .sheets import Book, SheetError, Table, cell_text, clear_book_cache, digits_only, guess_name_column, load_book_cached
 from .textutil import has_arabic, sanitize_filename
 from .visa import LEVEL_ICON, STATUSES, TICKET_STATES, Person, Policy, days_left, deadline_of, level_of
 
@@ -60,222 +72,16 @@ _ARABIC_TOKEN_RE = re.compile(r"[\u0600-\u06FF]+")
 _AR_TO_EN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 _DIR_CACHE_TTL = 30.0
-_BOOK_CACHE: dict[str, tuple[float, Book]] = {}
-_TABLE_CACHE: dict[tuple[str, str, int], tuple[float, Table, list[int]]] = {}
+_TABLE_CACHE: dict[tuple[str, str, int], tuple[tuple[int, int], Table, list[int]]] = {}
 _DIR_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, list[Path]]] = {}
 
 
 def clear_caches() -> None:
     """Clear workbook, table, and directory index caches (used by Refresh and tests)."""
-    _BOOK_CACHE.clear()
     _TABLE_CACHE.clear()
     _DIR_CACHE.clear()
     CL.clear_caches()
-
-
-# --------------------------------------------------------------------------- path resolution
-def strip_template_root(raw: str | None) -> str:
-    """Return the fixed directory root before any `{placeholder}` template segments."""
-    text = (raw or "").strip()
-    if not text:
-        return ""
-    if "{" in text:
-        fixed = re.split(r"\{", text, maxsplit=1)[0]
-        fixed = re.sub(r"[^/\\]*$", "", fixed)
-        text = fixed.strip()
-    text = text.rstrip("/\\")
-    if len(text) == 2 and text[1] == ":":
-        text += os.sep
-    return str(Path(text)) if text else ""
-
-
-@dataclass
-class ResolvedSource:
-    path: str
-    source: str
-    is_override: bool
-    exists: bool
-
-
-@dataclass
-class SheetConfig:
-    path: str
-    tab: str
-    name_column: str
-    header_row: int
-    source: str
-    is_override: bool
-    exists: bool
-    tabs: list[str] = field(default_factory=list)
-    columns: list[str] = field(default_factory=list)
-    all_sheets: bool = False
-    label: str = ""
-
-
-@dataclass
-class CandidateSources:
-    sheet: SheetConfig
-    cv_folder: ResolvedSource
-    package_folder: ResolvedSource
-    badge_folder: ResolvedSource
-    visa_folder: ResolvedSource
-    sheets: list[SheetConfig] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        if not self.sheets and self.sheet.path:
-            self.sheets = [self.sheet]
-
-
-def _pick_source(candidates: list[tuple[str, str]], is_dir: bool = True) -> ResolvedSource:
-    """Two-pass selection: prefer the first existing path, then the first configured non-empty path."""
-    cleaned: list[tuple[str, str]] = []
-    for raw, label in candidates:
-        p = (raw or "").strip()
-        if p:
-            cleaned.append((p, label))
-    for p, label in cleaned:
-        ok = Path(p).is_dir() if is_dir else Path(p).is_file()
-        if ok:
-            return ResolvedSource(p, label, is_override=False, exists=True)
-    if cleaned:
-        p, label = cleaned[0]
-        return ResolvedSource(p, label, is_override=False, exists=False)
-    return ResolvedSource("", "Not configured", is_override=False, exists=False)
-
-
-def _sheet_source_to_config(src: CL.SheetSource) -> SheetConfig:
-    return SheetConfig(
-        path=src.path,
-        tab=(src.sheets[0] if src.sheets else ""),
-        name_column=(src.columns[0] if src.columns else ""),
-        header_row=src.header_row,
-        source=src.source,
-        is_override=src.is_override,
-        exists=src.exists,
-        tabs=list(src.sheets),
-        columns=list(src.columns),
-        all_sheets=src.all_sheets,
-        label=src.display_name,
-    )
-
-
-def resolve_sheet_configs(settings) -> list[SheetConfig]:
-    """Resolve all configured candidate sheet sources (custom overrides or tool fallbacks)."""
-    sources = resolve_tool_sheet_sources(
-        settings,
-        "candidate_lookup",
-        col_key="info_name_column",
-        own_label="Custom",
-        fallback_chain=(
-            ("docpacker", "info_name_column", "Doc Packer sheet"),
-            ("badge_extractor", "info_search_column", "Badge Extractor sheet"),
-            ("cv_sorter", "info_name_column", "CV Sorter sheet"),
-            ("visa", "info_name_column", "Visa Tracker sheet"),
-        ),
-    )
-    return [_sheet_source_to_config(s) for s in sources]
-
-
-def resolve_sheet_config(settings) -> SheetConfig:
-    """Resolve primary candidate sheet path/tab/column/header_row from custom override or tool settings."""
-    configs = resolve_sheet_configs(settings)
-    if configs:
-        for cfg in configs:
-            if cfg.exists:
-                return cfg
-        return configs[0]
-    return SheetConfig("", "", "", 1, "Not configured", is_override=False, exists=False)
-
-
-def resolve_cv_folder(settings) -> ResolvedSource:
-    """Resolve the candidate CVs root folder."""
-    custom = str(settings.get("candidate_lookup.cv_folder", "") or "").strip()
-    if custom:
-        return ResolvedSource(custom, "Custom", is_override=True, exists=Path(custom).is_dir())
-
-    candidates: list[tuple[str, str]] = []
-    cv_dest = strip_template_root(str(settings.get("cv_sorter.dest_folder", "") or ""))
-    if cv_dest:
-        candidates.append((cv_dest, "CV Sorter output"))
-    badge_cv = str(settings.get("badge_extractor.cv_folder", "") or "").strip()
-    if badge_cv:
-        candidates.append((badge_cv, "Badge Extractor CVs folder"))
-    cv_watch = str(settings.get("cv_sorter.watch_folder", "") or "").strip()
-    if cv_watch:
-        candidates.append((str(Path(cv_watch) / "Sorted"), "CV Sorter watch/Sorted"))
-    fp_src = str(settings.get("file_picker.source", "") or "").strip()
-    if fp_src:
-        candidates.append((fp_src, "File Picker source"))
-    return _pick_source(candidates, is_dir=True)
-
-
-def resolve_package_folder(settings, cv_folder: str = "") -> ResolvedSource:
-    """Resolve the DocPacker package output folder (falling back to Documents/Packages under CVs)."""
-    custom = str(settings.get("candidate_lookup.package_folder", "") or "").strip()
-    if custom:
-        return ResolvedSource(custom, "Custom", is_override=True, exists=Path(custom).is_dir())
-
-    candidates: list[tuple[str, str]] = []
-    dp_out = strip_template_root(str(settings.get("docpacker.output_folder", "") or ""))
-    if dp_out:
-        candidates.append((dp_out, "Doc Packer output"))
-    if cv_folder and Path(cv_folder).is_dir():
-        root = Path(cv_folder)
-        for sub in ("Documents", "Packages"):
-            cand = root / sub
-            if cand.is_dir():
-                candidates.append((str(cand), "Auto-detected under CVs folder"))
-                break
-    return _pick_source(candidates, is_dir=True)
-
-
-def resolve_badge_folder(settings, cv_folder: str = "") -> ResolvedSource:
-    """Resolve the Badge Extractor output folder (falling back to Badges under CVs)."""
-    custom = str(settings.get("candidate_lookup.badge_folder", "") or "").strip()
-    if custom:
-        return ResolvedSource(custom, "Custom", is_override=True, exists=Path(custom).is_dir())
-
-    candidates: list[tuple[str, str]] = []
-    be_out = strip_template_root(str(settings.get("badge_extractor.output_folder", "") or ""))
-    if be_out:
-        candidates.append((be_out, "Badge Extractor output"))
-    if cv_folder and Path(cv_folder).is_dir():
-        cand = Path(cv_folder) / "Badges"
-        if cand.is_dir():
-            candidates.append((str(cand), "Auto-detected under CVs folder"))
-    return _pick_source(candidates, is_dir=True)
-
-
-def resolve_visa_folder(settings) -> ResolvedSource:
-    """Resolve the Visa Tracker data folder (read-only check for people.json)."""
-    raw = str(settings.get("visa.data_folder", "") or "").strip()
-    if raw:
-        folder = Path(raw)
-        label = "Visa Tracker data folder"
-    else:
-        folder = data_dir() / "visa_tracker"
-        label = "Default app data folder"
-    return ResolvedSource(str(folder), label, is_override=False, exists=(folder / "people.json").is_file())
-
-
-def resolve_sources(settings) -> CandidateSources:
-    """Resolve all candidate data sources from settings."""
-    sheets = resolve_sheet_configs(settings)
-    sheet = next((c for c in sheets if c.exists), sheets[0]) if sheets else SheetConfig(
-        "", "", "", 1, "Not configured", is_override=False, exists=False,
-    )
-    cv = resolve_cv_folder(settings)
-    pkg = resolve_package_folder(settings, cv_folder=cv.path)
-    badge = resolve_badge_folder(settings, cv_folder=cv.path)
-    visa = resolve_visa_folder(settings)
-    return CandidateSources(
-        sheet=sheet,
-        cv_folder=cv,
-        package_folder=pkg,
-        badge_folder=badge,
-        visa_folder=visa,
-        sheets=sheets,
-    )
+    clear_book_cache()
 
 
 # --------------------------------------------------------------------------- data models
@@ -358,20 +164,6 @@ class CandidateProfile:
 
 
 # --------------------------------------------------------------------------- sheet loading & search
-def _load_cached_book(path: str) -> Book:
-    p = Path(path)
-    if not p.is_file():
-        raise SheetError(f"The sheet was not found: {path}")
-    key = str(p)
-    mtime = p.stat().st_mtime
-    cached = _BOOK_CACHE.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    book = load_book(p)
-    _BOOK_CACHE[key] = (mtime, book)
-    return book
-
-
 def _active_column_indices(table: Table) -> list[int]:
     """Return column indices with real headings or non-empty data (avoids 16k empty Excel columns)."""
     active: list[int] = []
@@ -392,17 +184,20 @@ def _active_column_indices(table: Table) -> list[int]:
 
 def _cached_table(path: str, sheet: str, header_row: int) -> tuple[Table, list[int]]:
     p = Path(path)
-    mtime = p.stat().st_mtime
+    if not p.is_file():
+        raise SheetError(f"The sheet was not found: {path}")
+    st = p.stat()
+    sig = (st.st_mtime_ns, st.st_size)
     key = (str(p), sheet, max(1, int(header_row or 1)))
     cached = _TABLE_CACHE.get(key)
-    if cached and cached[0] == mtime:
+    if cached and cached[0] == sig:
         return cached[1], cached[2]
-    book = _load_cached_book(path)
+    book = load_book_cached(path)
     if sheet and sheet not in book.sheets:
         raise SheetError(f"The sheet has no tab called '{sheet}'. Tabs: {', '.join(book.names)}")
     table = book.table(sheet or None, key[2] - 1)
     active_cols = _active_column_indices(table)
-    _TABLE_CACHE[key] = (mtime, table, active_cols)
+    _TABLE_CACHE[key] = (sig, table, active_cols)
     return table, active_cols
 
 
@@ -440,12 +235,8 @@ def _extract_summary_map(fields: list[tuple[str, str]], candidate_name: str) -> 
     return out
 
 
-def _digits(value: str) -> str:
-    return re.sub(r"\D", "", (value or "").translate(_AR_TO_EN_DIGITS))
-
-
 def _phone_score(query_digits: str, cell_val: str) -> float:
-    cd = _digits(cell_val)
+    cd = digits_only(cell_val)
     if len(query_digits) < 6 or len(cd) < 6:
         return 0.0
     if query_digits == cd:
@@ -484,6 +275,126 @@ def _resolve_search_col_indices(
     return found or [guess_name_column(headers)]
 
 
+def _table_column_groups(
+    table: Table,
+    active_cols: list[int],
+    col_spec: Sequence[str] | str,
+    strict_columns: bool,
+) -> dict[str, Any]:
+    search_cols = _resolve_search_col_indices(table.headers, col_spec, strict=strict_columns)
+    guessed_name = guess_name_column(table.headers)
+    has_spec = bool(parse_multi_values(col_spec, exact_candidates=table.headers))
+    name_col = guessed_name if (not has_spec or guessed_name in search_cols) else search_cols[0]
+    merged_active = sorted(set(active_cols) | set(search_cols) | {name_col})
+    return {
+        "search_cols": search_cols,
+        "name_col": name_col,
+        "active_cols": merged_active,
+        "pp_cols": [
+            i for i in merged_active
+            if _PASSPORT_HDR.search(table.headers[i]) and not re.search(r"expir|issue|type|valid", table.headers[i], re.I)
+        ],
+        "badge_cols": [i for i in merged_active if _BADGE_HDR.search(table.headers[i])],
+        "phone_cols": [i for i in merged_active if _PHONE_HDR.search(table.headers[i])],
+        "email_cols": [i for i in merged_active if _EMAIL_HDR.search(table.headers[i])],
+        "ar_cols": [i for i in merged_active if i not in search_cols and _AR_NAME_HDR.search(table.headers[i])],
+    }
+
+
+def _prepare_sheet_query(query: str) -> dict[str, Any]:
+    q_clean = query.strip()
+    q_lower = q_clean.casefold()
+    name_queries = [q_clean]
+    if has_arabic(q_clean):
+        trans = transliterate_arabic(q_clean)
+        if trans and trans.casefold() != q_lower:
+            name_queries.append(trans)
+    return {
+        "q_clean": q_clean,
+        "q_lower": q_lower,
+        "q_pp": norm_passport(q_clean),
+        "q_digits": digits_only(q_clean),
+        "q_is_email": "@" in q_clean,
+        "name_queries": name_queries,
+    }
+
+
+def _score_sheet_row(
+    row: list[Any],
+    headers: list[str],
+    cols: dict[str, Any],
+    q_info: dict[str, Any],
+) -> tuple[float, str, str]:
+    best_score = 0.0
+    matched_by = "name"
+    matched_col = ""
+
+    q_pp = q_info["q_pp"]
+    if len(q_pp) >= 5 and cols["pp_cols"]:
+        for ci in cols["pp_cols"]:
+            if ci < len(row) and norm_passport(cell_text(row[ci])) == q_pp:
+                return 1.0, "passport", headers[ci]
+
+    q_digits = q_info["q_digits"]
+    if len(q_digits) >= 3 and cols["badge_cols"]:
+        for ci in cols["badge_cols"]:
+            if ci < len(row):
+                s_badge = _badge_no_score(q_digits, cell_text(row[ci]))
+                if s_badge > best_score:
+                    best_score, matched_by, matched_col = s_badge, "badge_no", headers[ci]
+
+    q_lower = q_info["q_lower"]
+    if best_score < 0.98 and q_info["q_is_email"] and cols["email_cols"]:
+        for ci in cols["email_cols"]:
+            if ci < len(row):
+                ev = cell_text(row[ci]).strip().casefold()
+                if ev == q_lower:
+                    return 0.99, "email", headers[ci]
+                if q_lower in ev and 0.90 > best_score:
+                    best_score, matched_by, matched_col = 0.90, "email", headers[ci]
+
+    if best_score < 0.96 and len(q_digits) >= 6 and cols["phone_cols"]:
+        for ci in cols["phone_cols"]:
+            if ci < len(row):
+                s_phone = _phone_score(q_digits, cell_text(row[ci]))
+                if s_phone > best_score:
+                    best_score, matched_by, matched_col = s_phone, "phone", headers[ci]
+
+    name_col = cols["name_col"]
+    q_clean = q_info["q_clean"]
+    name_queries = q_info["name_queries"]
+    if best_score < 1.0:
+        for ci in cols["search_cols"]:
+            if ci >= len(row):
+                continue
+            val = cell_text(row[ci]).strip()
+            if not val:
+                continue
+            col_hdr = headers[ci]
+            for nq in name_queries:
+                s_name = _name_similarity_score(nq, val)
+                if s_name > best_score:
+                    best_score, matched_by, matched_col = s_name, "name", col_hdr
+            if best_score < 1.0:
+                s_val, by_val = score_cell_value(q_clean, val, use_passport_name=False)
+                if s_val > best_score:
+                    best_score = s_val
+                    matched_by = by_val if ci != name_col else ("name" if by_val == "exact" else by_val)
+                    matched_col = col_hdr
+
+    if best_score < 0.99 and cols["ar_cols"]:
+        for ci in cols["ar_cols"]:
+            if ci < len(row):
+                av = cell_text(row[ci]).strip()
+                if av:
+                    for nq in name_queries:
+                        s_ar = _name_similarity_score(nq, av)
+                        if s_ar > best_score:
+                            best_score, matched_by, matched_col = s_ar, "arabic_name", headers[ci]
+
+    return best_score, matched_by, matched_col
+
+
 def _search_table(
     table: Table,
     active_cols: list[int],
@@ -499,110 +410,18 @@ def _search_table(
     if not table.headers or not table.rows:
         return []
     col_spec: Sequence[str] | str = columns if columns else name_column
-    search_cols = _resolve_search_col_indices(table.headers, col_spec, strict=strict_columns)
-    guessed_name = guess_name_column(table.headers)
-    name_col = guessed_name if (not parse_multi_values(col_spec, exact_candidates=table.headers) or guessed_name in search_cols) else search_cols[0]
-
-    active_set = set(active_cols) | set(search_cols) | {name_col}
-    active_cols = sorted(active_set)
-
-    pp_cols = [
-        i for i in active_cols
-        if _PASSPORT_HDR.search(table.headers[i]) and not re.search(r"expir|issue|type|valid", table.headers[i], re.I)
-    ]
-    badge_cols = [i for i in active_cols if _BADGE_HDR.search(table.headers[i])]
-    phone_cols = [i for i in active_cols if _PHONE_HDR.search(table.headers[i])]
-    email_cols = [i for i in active_cols if _EMAIL_HDR.search(table.headers[i])]
-    ar_cols = [i for i in active_cols if i not in search_cols and _AR_NAME_HDR.search(table.headers[i])]
-
-    q_clean = query.strip()
-    q_pp = _norm_passport(q_clean)
-    q_digits = _digits(q_clean)
-    q_is_email = "@" in q_clean
-    q_lower = q_clean.casefold()
-
-    name_queries = [q_clean]
-    if has_arabic(q_clean):
-        trans = transliterate_arabic(q_clean)
-        if trans and trans.casefold() != q_lower:
-            name_queries.append(trans)
+    cols = _table_column_groups(table, active_cols, col_spec, strict_columns)
+    q_info = _prepare_sheet_query(query)
+    name_col = cols["name_col"]
 
     hits: list[SheetRecord] = []
     for row, excel_row in zip(table.rows, table.excel_rows):
         cand_name = cell_text(row[name_col]).strip() if name_col < len(row) else ""
-        best_score = 0.0
-        matched_by = "name"
-        matched_col = ""
-
-        # 1. Exact passport match
-        if len(q_pp) >= 5 and pp_cols:
-            for ci in pp_cols:
-                if ci < len(row) and _norm_passport(cell_text(row[ci])) == q_pp:
-                    best_score, matched_by, matched_col = 1.0, "passport", table.headers[ci]
-                    break
-
-        # 2. Badge number match
-        if best_score < 1.0 and len(q_digits) >= 3 and badge_cols:
-            for ci in badge_cols:
-                if ci < len(row):
-                    s_badge = _badge_no_score(q_digits, cell_text(row[ci]))
-                    if s_badge > best_score:
-                        best_score, matched_by, matched_col = s_badge, "badge_no", table.headers[ci]
-
-        # 3. Email match
-        if best_score < 0.98 and q_is_email and email_cols:
-            for ci in email_cols:
-                if ci < len(row):
-                    ev = cell_text(row[ci]).strip().casefold()
-                    if ev == q_lower:
-                        best_score, matched_by, matched_col = 0.99, "email", table.headers[ci]
-                        break
-                    if q_lower in ev and 0.90 > best_score:
-                        best_score, matched_by, matched_col = 0.90, "email", table.headers[ci]
-
-        # 4. Phone match
-        if best_score < 0.96 and len(q_digits) >= 6 and phone_cols:
-            for ci in phone_cols:
-                if ci < len(row):
-                    s_phone = _phone_score(q_digits, cell_text(row[ci]))
-                    if s_phone > best_score:
-                        best_score, matched_by, matched_col = s_phone, "phone", table.headers[ci]
-
-        # 5. Selected search columns (name, Arabic name, custom columns, codes, etc.)
-        if best_score < 1.0:
-            for ci in search_cols:
-                if ci >= len(row):
-                    continue
-                val = cell_text(row[ci]).strip()
-                if not val:
-                    continue
-                col_hdr = table.headers[ci]
-                for nq in name_queries:
-                    s_name = _name_similarity_score(nq, val)
-                    if s_name > best_score:
-                        best_score, matched_by, matched_col = s_name, "name", col_hdr
-                if best_score < 1.0:
-                    s_val, by_val = _score_cell_value(q_clean, val, use_passport_name=False)
-                    if s_val > best_score:
-                        best_score = s_val
-                        matched_by = by_val if ci != name_col else ("name" if by_val == "exact" else by_val)
-                        matched_col = col_hdr
-
-        # 6. Extra Arabic name column match
-        if best_score < 0.99 and ar_cols:
-            for ci in ar_cols:
-                if ci < len(row):
-                    av = cell_text(row[ci]).strip()
-                    if av:
-                        for nq in name_queries:
-                            s_ar = _name_similarity_score(nq, av)
-                            if s_ar > best_score:
-                                best_score, matched_by, matched_col = s_ar, "arabic_name", table.headers[ci]
-
+        best_score, matched_by, matched_col = _score_sheet_row(row, table.headers, cols, q_info)
         if best_score >= threshold:
             fields = [
                 (table.headers[i], cell_text(row[i]).strip())
-                for i in active_cols
+                for i in cols["active_cols"]
                 if i < len(row) and cell_text(row[i]).strip()
             ]
             summary = _extract_summary_map(fields, cand_name)
@@ -623,6 +442,31 @@ def _search_table(
     return hits
 
 
+def _resolve_sheet_tabs(book: Book, cfg: SheetConfig, all_tabs: bool) -> tuple[list[str], bool]:
+    effective_all_tabs = bool(all_tabs or cfg.all_sheets or cfg.tab.strip() == "*")
+    wanted_tabs = list(cfg.tabs) if cfg.tabs else (
+        [] if cfg.tab.strip() == "*" else parse_multi_values(cfg.tab, exact_candidates=book.names)
+    )
+    if effective_all_tabs:
+        return list(book.names), True
+    if not wanted_tabs:
+        return [book.names[0]], False
+    by_low = {n.casefold(): n for n in book.names}
+    tabs_to_search: list[str] = []
+    seen_tabs: set[str] = set()
+    missing_tabs: list[str] = []
+    for wt in wanted_tabs:
+        actual = by_low.get(wt.casefold())
+        if actual is None:
+            missing_tabs.append(wt)
+        elif actual.casefold() not in seen_tabs:
+            seen_tabs.add(actual.casefold())
+            tabs_to_search.append(actual)
+    if not tabs_to_search or (len(wanted_tabs) == 1 and missing_tabs):
+        raise SheetError(f"The sheet has no tab called '{missing_tabs[0]}'. Tabs: {', '.join(book.names)}")
+    return tabs_to_search, len(tabs_to_search) > 1
+
+
 def search_sheet(
     cfg: SheetConfig,
     query: str,
@@ -635,36 +479,12 @@ def search_sheet(
     q = (query or "").strip()
     if not q or not cfg.path:
         return []
-    book = _load_cached_book(cfg.path)
+    book = load_book_cached(cfg.path)
     if not book.names:
         return []
 
-    effective_all_tabs = bool(all_tabs or cfg.all_sheets or cfg.tab.strip() == "*")
-    wanted_tabs = list(cfg.tabs) if cfg.tabs else ([] if cfg.tab.strip() == "*" else parse_multi_values(cfg.tab, exact_candidates=book.names))
+    tabs_to_search, multi_tab = _resolve_sheet_tabs(book, cfg, all_tabs)
     wanted_cols = list(cfg.columns) if cfg.columns else parse_multi_values(cfg.name_column)
-
-    if effective_all_tabs:
-        tabs_to_search = list(book.names)
-    elif wanted_tabs:
-        by_low = {n.casefold(): n for n in book.names}
-        tabs_to_search = []
-        seen_tabs: set[str] = set()
-        missing_tabs: list[str] = []
-        for wt in wanted_tabs:
-            actual = by_low.get(wt.casefold())
-            if actual is None:
-                missing_tabs.append(wt)
-            elif actual.casefold() not in seen_tabs:
-                seen_tabs.add(actual.casefold())
-                tabs_to_search.append(actual)
-        if not tabs_to_search:
-            raise SheetError(f"The sheet has no tab called '{missing_tabs[0]}'. Tabs: {', '.join(book.names)}")
-        if len(wanted_tabs) == 1 and missing_tabs:
-            raise SheetError(f"The sheet has no tab called '{missing_tabs[0]}'. Tabs: {', '.join(book.names)}")
-    else:
-        tabs_to_search = [book.names[0]]
-
-    multi_tab = len(tabs_to_search) > 1 or effective_all_tabs
     strict_cols = (not multi_tab) and len(wanted_cols) <= 1
     src_label = cfg.label or Path(cfg.path).name
 
@@ -865,6 +685,57 @@ def _history_cv_files(history_path: Path | None) -> list[Path]:
     return out
 
 
+def _score_file_by_kind(
+    kind: str,
+    p: Path,
+    parent_name: str,
+    queries: list[tuple[str, list[str]]],
+) -> tuple[float, str]:
+    if kind == "cv":
+        stem_clean = _clean_cv_label(p.stem)
+        parent_clean = _clean_cv_label(parent_name)
+        parent_prefix = _clean_cv_label(parent_name.split(" - ", 1)[0]) if " - " in parent_name else ""
+        texts = [t for t in (stem_clean, parent_clean, parent_prefix, f"{parent_clean} {stem_clean}".strip()) if t]
+        return max((_score_text_against_queries(t, queries) for t in texts), default=0.0), ""
+    if kind == "package":
+        stem_head = p.stem.split(" - package", 1)[0] if " - package" in p.stem.casefold() else p.stem
+        stem_clean = _clean_package_label(stem_head)
+        parent_clean = _clean_package_label(parent_name)
+        texts = [t for t in (stem_clean, parent_clean, f"{parent_clean} {stem_clean}".strip()) if t]
+        return max((_score_text_against_queries(t, queries) for t in texts), default=0.0), ""
+    texts, detected_no = _badge_candidates_from_stem(p.stem)
+    return max((_score_text_against_queries(t, queries) for t in texts), default=0.0), detected_no
+
+
+def _apply_file_id_bonus(
+    score: float,
+    stem: str,
+    parent_name: str,
+    id_digits: list[str],
+    pp_norm: str,
+) -> float:
+    raw_id_hay = f"{stem} {parent_name}".translate(_AR_TO_EN_DIGITS)
+    digit_groups = re.findall(r"\d+", raw_id_hay)
+    joined_digits = "".join(digit_groups)
+    for d in id_digits:
+        if d in digit_groups:
+            score = max(score, 0.99)
+        elif d in joined_digits:
+            score = max(score, 0.90)
+    if len(pp_norm) >= 5 and pp_norm in norm_passport(raw_id_hay):
+        score = max(score, 0.98)
+    return score
+
+
+def _relative_label(p: Path, root: Path | None) -> str:
+    if root and _is_relative_to(p, root):
+        try:
+            return str(p.resolve().relative_to(root.resolve()))
+        except (OSError, ValueError):
+            return p.parent.name
+    return str(p.parent)
+
+
 def find_candidate_files(
     kind: str,
     folder: str | Path,
@@ -885,10 +756,10 @@ def find_candidate_files(
     queries = _build_queries(raw_query, candidate_name, arabic_name, extra_names)
     id_digits: list[str] = []
     for raw_id in (badge_no, raw_query):
-        d = _digits(raw_id)
+        d = digits_only(raw_id)
         if len(d) >= 3 and d not in id_digits:
             id_digits.append(d)
-    pp_norm = _norm_passport(passport_no or (raw_query if re.search(r"[A-Za-z]\d|\d[A-Za-z]", raw_query) else ""))
+    pp_norm = norm_passport(passport_no or (raw_query if re.search(r"[A-Za-z]\d|\d[A-Za-z]", raw_query) else ""))
 
     if not queries and not id_digits and len(pp_norm) < 5:
         return []
@@ -907,47 +778,10 @@ def find_candidate_files(
             continue
 
         parent_name = p.parent.name if (root and p.parent != root) else ""
-        extra = ""
-
-        if kind == "cv":
-            stem_clean = _clean_cv_label(p.stem)
-            parent_clean = _clean_cv_label(parent_name)
-            parent_prefix = _clean_cv_label(parent_name.split(" - ", 1)[0]) if " - " in parent_name else ""
-            texts = [t for t in (stem_clean, parent_clean, parent_prefix, f"{parent_clean} {stem_clean}".strip()) if t]
-            score = max((_score_text_against_queries(t, queries) for t in texts), default=0.0)
-        elif kind == "package":
-            stem_head = p.stem.split(" - package", 1)[0] if " - package" in p.stem.casefold() else p.stem
-            stem_clean = _clean_package_label(stem_head)
-            parent_clean = _clean_package_label(parent_name)
-            texts = [t for t in (stem_clean, parent_clean, f"{parent_clean} {stem_clean}".strip()) if t]
-            score = max((_score_text_against_queries(t, queries) for t in texts), default=0.0)
-        else:
-            texts, detected_no = _badge_candidates_from_stem(p.stem)
-            extra = detected_no
-            score = max((_score_text_against_queries(t, queries) for t in texts), default=0.0)
-
-        # Digit / badge / passport matching
-        raw_id_hay = f"{p.stem} {parent_name}".translate(_AR_TO_EN_DIGITS)
-        digit_groups = re.findall(r"\d+", raw_id_hay)
-        joined_digits = "".join(digit_groups)
-        for d in id_digits:
-            if d in digit_groups:
-                score = max(score, 0.99)
-            elif d in joined_digits:
-                score = max(score, 0.90)
-        if len(pp_norm) >= 5 and pp_norm in _norm_passport(raw_id_hay):
-            score = max(score, 0.98)
-
+        score, extra = _score_file_by_kind(kind, p, parent_name, queries)
+        score = _apply_file_id_bonus(score, p.stem, parent_name, id_digits, pp_norm)
         if score < threshold:
             continue
-
-        if root and _is_relative_to(p, root):
-            try:
-                rel = str(p.resolve().relative_to(root.resolve()))
-            except (OSError, ValueError):
-                rel = p.parent.name
-        else:
-            rel = str(p.parent)
 
         prev = best_by_resolved.get(res_key)
         if prev is None or score > prev.score:
@@ -955,7 +789,7 @@ def find_candidate_files(
                 kind=kind,
                 path=p,
                 score=score,
-                relative=rel,
+                relative=_relative_label(p, root),
                 size=st.st_size,
                 mtime=st.st_mtime,
                 extra=extra,
@@ -1067,8 +901,8 @@ def find_visa_matches(
     ticket_labels = dict(TICKET_STATES)
 
     queries = _build_queries(query, candidate_name)
-    q_pp = _norm_passport(passport_no or (query if re.search(r"[A-Za-z]\d|\d[A-Za-z]", query) else ""))
-    q_digits = _digits(query)
+    q_pp = norm_passport(passport_no or (query if re.search(r"[A-Za-z]\d|\d[A-Za-z]", query) else ""))
+    q_digits = digits_only(query)
 
     hits: list[VisaSummary] = []
     for raw in raw_people:
@@ -1076,7 +910,7 @@ def find_visa_matches(
             continue
         p = Person.from_dict(raw)
         score = 0.0
-        if len(q_pp) >= 5 and _norm_passport(p.passport_no) == q_pp:
+        if len(q_pp) >= 5 and norm_passport(p.passport_no) == q_pp:
             score = 1.0
         if score < 0.99 and len(q_digits) >= 6 and p.phone:
             score = max(score, _phone_score(q_digits, p.phone))

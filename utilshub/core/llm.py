@@ -39,8 +39,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlparse
 
-_log = __import__("logging").getLogger(__name__)
-
 log = logging.getLogger(__name__)
 
 DEFAULT_HOST = "http://localhost:11434"
@@ -241,7 +239,8 @@ def reset_backoff() -> None:
 def _detail(raw: bytes | str) -> str:
     try:
         data = json.loads(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
-    except Exception:
+    except (ValueError, TypeError, UnicodeError):
+        log.debug("Could not parse LLM error response as JSON", exc_info=True)
         return ""
     err = data.get("error") if isinstance(data, dict) else None
     if isinstance(err, dict):
@@ -288,8 +287,8 @@ def _send(cfg: LlmConfig, prof: Profile, url: str, payload: dict | None = None, 
             raw = b""
             try:
                 raw = exc.read()
-            except Exception:
-                _log.debug("ignored error", exc_info=True)
+            except (OSError, ValueError):
+                log.debug("Could not read HTTP error body", exc_info=True)
             retryable = exc.code in (429, 529) or (exc.code == 503 and prof.provider != OLLAMA)
             if retryable and attempt < 2:
                 attempt += 1

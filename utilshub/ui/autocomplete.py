@@ -20,7 +20,7 @@ from tkinter import ttk
 from typing import Callable, Iterable
 
 from ..core.autocomplete import Autocomplete, Expansion, Result, Suggestion, parse_shortcuts
-from .widgets import app_of, ask_text, info
+from .widgets import app_of, ask_text, info, safe_after_cancel
 
 log = logging.getLogger(__name__)
 
@@ -108,7 +108,7 @@ class AutocompleteController:
                 raw = self.w.cget("values")
                 vals = self.w.tk.splitlist(raw) if isinstance(raw, str) else raw
                 return [str(v) for v in vals]
-            except Exception:
+            except tk.TclError:
                 return []
         return []
 
@@ -170,10 +170,7 @@ class AutocompleteController:
 
     def _later(self) -> None:
         if self._job is not None:
-            try:
-                self.w.after_cancel(self._job)
-            except Exception:
-                pass
+            safe_after_cancel(self.w, self._job)
         self._job = self.w.after(15, self._refresh)
 
     def _focus_out(self, _e=None) -> None:
@@ -185,6 +182,9 @@ class AutocompleteController:
         if e is not None and e.widget is not self.w:
             return
         self._dead = True
+        if self._job is not None:
+            safe_after_cancel(self.w, self._job)
+            self._job = None
         self.hide(destroy=True)
         self._unsub()
 
@@ -240,10 +240,12 @@ class AutocompleteController:
         except tk.TclError:
             pass
         lb = tk.Listbox(pop, exportselection=False, activestyle="none", width=0, borderwidth=0, takefocus=0)
-        try:
-            self.app.theme.style_listbox(lb)
-        except Exception:
-            pass
+        theme = getattr(self.app, "theme", None)
+        if theme is not None and hasattr(theme, "style_listbox"):
+            try:
+                theme.style_listbox(lb)
+            except tk.TclError:
+                pass
         lb.pack(fill="both", expand=True)
         lb.bind("<Button-1>", self._click)
         lb.bind("<Motion>", self._hover)
@@ -272,10 +274,7 @@ class AutocompleteController:
 
     def hide(self, destroy: bool = False) -> None:
         if self._hide_job is not None:
-            try:
-                self.w.after_cancel(self._hide_job)
-            except Exception:
-                pass
+            safe_after_cancel(self.w, self._hide_job)
             self._hide_job = None
         self.result = None
         if self.popup is not None:

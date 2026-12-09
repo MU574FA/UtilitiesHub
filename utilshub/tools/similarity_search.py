@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import tkinter as tk
-from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import Callable
@@ -13,7 +12,6 @@ from ..core import ocr
 from ..core.fileops import batch_note, new_batch, transfer
 from ..core.ocr_search import (
     CHANGE_POLICIES,
-    FILE_TYPE_GROUPS,
     SEARCH_MODES,
     CachedDoc,
     ChangedFile,
@@ -36,10 +34,11 @@ from ..core.readers import ReadOptions, supported_extensions
 from ..core.schema import Opt
 from ..core.sheets import write_xlsx
 from ..core.system import open_path, reveal
-from ..core.textutil import human_size, parse_ext_list
+from ..core.textutil import parse_ext_list
 from ..ui.autocomplete import attach as autocomplete
 from ..ui.viewer import PageViewer
-from ..ui.widgets import DataTable, Tooltip, confirm, copy_to_clipboard, error, info, modal, style_text
+from ..ui.widgets import DataTable, Tooltip, copy_to_clipboard, error, info, modal, safe_after_cancel, style_text
+from ._sim_dialogs import CacheManagerDialog, ChangedFilesDialog  # noqa: F401  (re-exported)
 from .base import Command, Tool
 
 _IMAGE_CLIP_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".gif")
@@ -50,210 +49,6 @@ _FILE_TYPE_CHOICES = [
     ("office", "Office"),
     ("text", "Plain text"),
 ]
-
-
-class ChangedFilesDialog:
-    """Ask the user which modified/reconfigured cached files should be re-OCR'd."""
-
-    def __init__(self, parent: tk.Misc, changed: list[ChangedFile], tool: "SimilaritySearch") -> None:
-        self.tool = tool
-        self.changed = changed
-        self.chosen: list[str] = []
-        self.cancelled = True
-        self.win, body = modal(parent, f"Changed files detected ({len(changed)})", 760, 440)
-        self.win.minsize(600, 340)
-
-        ttk.Label(
-            body,
-            text=(
-                f"{len(changed)} cached file(s) changed since they were last OCR'd. "
-                "Tick the files to re-OCR and update in the cache (unticked files keep their cached text):"
-            ),
-            wraplength=700,
-            justify="left",
-        ).pack(anchor="w", pady=(0, 8))
-
-        self.vars: dict[str, tk.BooleanVar] = {}
-        box = ttk.Frame(body)
-        box.pack(fill="both", expand=True)
-
-        canvas = tk.Canvas(box, highlightthickness=0, borderwidth=0)
-        sb = ttk.Scrollbar(box, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        inner = ttk.Frame(canvas)
-        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
-
-        for cf in changed:
-            v = tk.BooleanVar(value=True)
-            self.vars[cf.path] = v
-            row = ttk.Frame(inner, padding=(2, 3))
-            row.pack(fill="x")
-            why = "Content changed" if cf.reason == "modified" else "OCR settings changed"
-            old_t = datetime.fromtimestamp(cf.old_mtime).strftime("%Y-%m-%d %H:%M") if cf.old_mtime else "?"
-            new_t = datetime.fromtimestamp(cf.new_mtime).strftime("%Y-%m-%d %H:%M") if cf.new_mtime else "?"
-            detail = f"{Path(cf.path).name}  —  {why}  ({human_size(cf.old_size)} → {human_size(cf.new_size)}, {old_t} → {new_t})"
-            cb = ttk.Checkbutton(row, text=detail, variable=v)
-            cb.pack(side="left", anchor="w")
-            Tooltip(cb, cf.path)
-
-        sel_bar = ttk.Frame(body)
-        sel_bar.pack(fill="x", pady=(6, 4))
-        ttk.Button(sel_bar, text="Select all", style="Tiny.TButton", command=lambda: self._set_all(True)).pack(side="left")
-        ttk.Button(sel_bar, text="Select none", style="Tiny.TButton", command=lambda: self._set_all(False)).pack(side="left", padx=6)
-        self.always_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(sel_bar, text="Always re-OCR changed files automatically", variable=self.always_var).pack(side="right")
-
-        btn_bar = ttk.Frame(body)
-        btn_bar.pack(fill="x", pady=(8, 0))
-        ttk.Button(btn_bar, text="Re-OCR selected", style="Accent.TButton", command=self._ok).pack(side="right")
-        ttk.Button(btn_bar, text="Keep all cached", command=self._keep_all).pack(side="right", padx=6)
-        ttk.Button(btn_bar, text="Cancel", command=self._cancel).pack(side="right")
-        self.win.bind("<Escape>", lambda _e: self._cancel())
-        self.win.protocol("WM_DELETE_WINDOW", self._cancel)
-        self.win.grab_set()
-        self.win.wait_window()
-
-    def _set_all(self, value: bool) -> None:
-        for v in self.vars.values():
-            v.set(value)
-
-    def _ok(self) -> None:
-        self.chosen = [p for p, v in self.vars.items() if v.get()]
-        self.cancelled = False
-        if self.always_var.get():
-            self.tool.put("on_file_changed", "auto")
-        self.win.destroy()
-
-    def _keep_all(self) -> None:
-        self.chosen = []
-        self.cancelled = False
-        self.win.destroy()
-
-    def _cancel(self) -> None:
-        self.chosen = []
-        self.cancelled = True
-        self.win.destroy()
-
-
-class CacheManagerDialog:
-    """Inspect, search, prune, export, or clear the persistent OCR cache."""
-
-    def __init__(self, parent: tk.Misc, tool: "SimilaritySearch") -> None:
-        self.tool = tool
-        self.win, body = modal(parent, "OCR Cache Manager", 820, 520)
-        self.win.minsize(640, 380)
-
-        self.stats_lbl = ttk.Label(body, style="Muted.TLabel")
-        self.stats_lbl.pack(anchor="w", pady=(0, 6))
-
-        self.table = DataTable(
-            body,
-            [
-                ("file", "File", 210),
-                ("kind", "Type", 65),
-                ("pages", "Pages", 55, "e"),
-                ("chars", "Chars", 75, "e"),
-                ("how", "Read by", 85),
-                ("status", "Status", 80),
-                ("folder", "Folder", 240),
-            ],
-            height=14,
-            searchable=True,
-            stretch="folder",
-        )
-        self.table.pack(fill="both", expand=True)
-        self.table.tag_colors(missing="err", ok="ok")
-
-        bar = ttk.Frame(body)
-        bar.pack(fill="x", pady=(8, 0))
-        ttk.Button(bar, text="Remove selected", command=self.remove_selected).pack(side="left")
-        ttk.Button(bar, text="Prune missing", command=self.prune_missing).pack(side="left", padx=6)
-        ttk.Button(bar, text="Export TXT…", command=self.export_txt).pack(side="left")
-        ttk.Button(bar, text="Export JSON…", command=self.export_json).pack(side="left", padx=6)
-        ttk.Button(bar, text="Clear all", command=self.clear_all).pack(side="left")
-        ttk.Button(bar, text="Close", command=self.win.destroy).pack(side="right")
-
-        self.refresh()
-
-    def refresh(self) -> None:
-        self.table.clear()
-        for row in self.tool.store.list_summaries():
-            status = "OK" if row["exists"] else "Missing"
-            tag = () if row["exists"] else ("missing",)
-            self.table.add(
-                {
-                    "file": row["name"],
-                    "kind": row["kind"],
-                    "pages": row["pages"],
-                    "chars": row["char_count"],
-                    "how": "OCR" if row["used_ocr"] else "text layer",
-                    "status": status,
-                    "folder": row["folder"],
-                },
-                iid=row["norm_path"],
-                tags=tag,
-            )
-        st = self.tool.store.stats()
-        self.stats_lbl.configure(
-            text=(
-                f"{st['docs']} cached document(s) • {st['pages']} page(s) • {st['chars']:,} character(s) • "
-                f"DB size {human_size(st['db_bytes'])} • {st['db_path']}"
-            )
-        )
-        self.tool._refresh_cache_btn()
-
-    def remove_selected(self) -> None:
-        sel = self.table.selection()
-        if not sel:
-            return
-        self.tool.store.delete(sel)
-        for np in sel:
-            self.tool.active_docs.pop(np, None)
-        self.tool._invalidate_index()
-        self.refresh()
-
-    def prune_missing(self) -> None:
-        removed = self.tool.store.prune_missing()
-        self.tool._drop_missing_active()
-        self.refresh()
-        self.tool.app.notify(f"Pruned {removed} missing file(s) from cache")
-
-    def export_txt(self) -> None:
-        path = filedialog.asksaveasfilename(
-            title="Export cached OCR text",
-            defaultextension=".txt",
-            initialdir=self.tool.output_dir(),
-            initialfile="ocr-cache.txt",
-            filetypes=[("Text", "*.txt")],
-            parent=self.win,
-        )
-        if path:
-            n = self.tool.store.export_to_txt(path)
-            self.tool.app.notify(f"Exported {n} document(s) to {Path(path).name}")
-
-    def export_json(self) -> None:
-        path = filedialog.asksaveasfilename(
-            title="Export cached OCR JSON",
-            defaultextension=".json",
-            initialdir=self.tool.output_dir(),
-            initialfile="ocr-cache.json",
-            filetypes=[("JSON", "*.json")],
-            parent=self.win,
-        )
-        if path:
-            n = self.tool.store.export_to_json(path)
-            self.tool.app.notify(f"Exported {n} document(s) to {Path(path).name}")
-
-    def clear_all(self) -> None:
-        if confirm(self.win, "Clear all cached OCR text from the database?"):
-            self.tool.store.clear()
-            self.tool.active_docs.clear()
-            self.tool._invalidate_index()
-            self.refresh()
 
 
 class SimilaritySearch(Tool):
@@ -313,15 +108,14 @@ class SimilaritySearch(Tool):
         self._changed_prompt: Callable[[list[ChangedFile]], tuple[list[str], bool] | None] | None = None
 
     # ------------------------------------------------------------------ UI
+    def _make_var(self, key: str, kind=tk.StringVar):
+        v = kind(value=self.get(key))
+        v.trace_add("write", lambda *_a, k=key, vv=v: self._store_var(k, vv))
+        self.vars[key] = v
+        return v
+
     def build(self, parent: ttk.Frame) -> None:
         self.vars: dict[str, tk.Variable] = {}
-
-        def var(key: str, kind=tk.StringVar):
-            v = kind(value=self.get(key))
-            v.trace_add("write", lambda *_a, k=key, vv=v: self._store_var(k, vv))
-            self.vars[key] = v
-            return v
-
         paned = ttk.PanedWindow(parent, orient="horizontal")
         paned.pack(fill="both", expand=True)
         left = ttk.Frame(paned, padding=(0, 0, 6, 0))
@@ -329,7 +123,17 @@ class SimilaritySearch(Tool):
         paned.add(left, weight=1)
         paned.add(right, weight=4)
 
-        # --- Left: sources & smart OCR cache
+        self._build_sources_pane(left)
+        self._build_query_pane(right)
+        self._build_action_bar(right)
+        self._build_results_and_inspector(right)
+
+        self._apply_preview_setting()
+        self._show_sources()
+        self._refresh_recent_menu()
+        self._refresh_cache_btn()
+
+    def _build_sources_pane(self, left: ttk.Frame) -> None:
         hdr = ttk.Frame(left)
         hdr.pack(fill="x")
         ttk.Label(hdr, text="Search in", style="H3.TLabel").pack(side="left")
@@ -371,7 +175,7 @@ class SimilaritySearch(Tool):
             ("Auto-index", "auto_index"),
             ("All cached files", "include_all_cached"),
         ):
-            ttk.Checkbutton(left, text=txt, variable=var(key, tk.BooleanVar)).pack(anchor="w")
+            ttk.Checkbutton(left, text=txt, variable=self._make_var(key, tk.BooleanVar)).pack(anchor="w")
 
         frow = ttk.Frame(left)
         frow.pack(fill="x", pady=(3, 2))
@@ -386,7 +190,7 @@ class SimilaritySearch(Tool):
         erow = ttk.Frame(left)
         erow.pack(fill="x", pady=2)
         ttk.Label(erow, text="Exts").pack(side="left")
-        self.ext_entry = ttk.Entry(erow, width=14, textvariable=var("extensions"))
+        self.ext_entry = ttk.Entry(erow, width=14, textvariable=self._make_var("extensions"))
         self.ext_entry.pack(side="left", padx=4, fill="x", expand=True)
         autocomplete(self.ext_entry, "similarity_search.extensions")
 
@@ -399,7 +203,7 @@ class SimilaritySearch(Tool):
         reocr_b.pack(fill="x", pady=(3, 0))
         Tooltip(reocr_b, "Force re-OCR on all active sources")
 
-        # --- Right: query + results + inspector
+    def _build_query_pane(self, right: ttk.Frame) -> None:
         qbox = ttk.LabelFrame(right, text="Search by text, file, folder, or clipboard image", padding=(6, 4))
         qbox.pack(fill="x")
 
@@ -414,14 +218,14 @@ class SimilaritySearch(Tool):
         mode_combo.bind("<<ComboboxSelected>>", self._on_mode_selected)
 
         ttk.Label(r1, text="Min %").pack(side="left")
-        ttk.Spinbox(r1, from_=20, to=100, width=4, textvariable=var("threshold", tk.IntVar)).pack(side="left", padx=(2, 4))
-        chk_all = ttk.Checkbutton(r1, text="AND", variable=var("match_all_lines", tk.BooleanVar))
+        ttk.Spinbox(r1, from_=20, to=100, width=4, textvariable=self._make_var("threshold", tk.IntVar)).pack(side="left", padx=(2, 4))
+        chk_all = ttk.Checkbutton(r1, text="AND", variable=self._make_var("match_all_lines", tk.BooleanVar))
         chk_all.pack(side="left")
         Tooltip(chk_all, "Require all query lines to match (AND)")
-        chk_tol = ttk.Checkbutton(r1, text="OCR-tol", variable=var("ocr_tolerant", tk.BooleanVar))
+        chk_tol = ttk.Checkbutton(r1, text="OCR-tol", variable=self._make_var("ocr_tolerant", tk.BooleanVar))
         chk_tol.pack(side="left", padx=3)
         Tooltip(chk_tol, "OCR-tolerant matching (rn/m, 0/O, 1/l, Arabic/accents)")
-        ttk.Checkbutton(r1, text="Live", variable=var("live_search", tk.BooleanVar)).pack(side="left")
+        ttk.Checkbutton(r1, text="Live", variable=self._make_var("live_search", tk.BooleanVar)).pack(side="left")
 
         self.recent_btn = ttk.Menubutton(r1, text="Recent ▾", style="Tiny.TMenubutton")
         self.recent_menu = tk.Menu(self.recent_btn, tearoff=False)
@@ -455,7 +259,7 @@ class SimilaritySearch(Tool):
         ttk.Label(r3, text="Exclude:", style="Muted.TLabel").pack(side="right", padx=(6, 4))
         self.exclude_var.trace_add("write", lambda *_a: self._schedule_live_search())
 
-        # Action bar + dedicated summary line so buttons never squeeze
+    def _build_action_bar(self, right: ttk.Frame) -> None:
         abar = ttk.Frame(right)
         abar.pack(fill="x", pady=(4, 2))
         ttk.Button(abar, text="Copy files…", style="Tiny.TButton", command=self.copy_matching_files).pack(side="left")
@@ -465,12 +269,12 @@ class SimilaritySearch(Tool):
         ttk.Button(abar, text="Copy results", style="Tiny.TButton",
                    command=lambda: self.results.copy_selected(all_rows=True)).pack(side="left")
 
-        pv = var("preview", tk.BooleanVar)
+        pv = self._make_var("preview", tk.BooleanVar)
         ttk.Checkbutton(abar, text="Preview", variable=pv, command=self._apply_preview_setting).pack(side="right")
         self.summary = ttk.Label(right, style="Muted.TLabel", text="Add files/folders to index and search.")
         self.summary.pack(anchor="w", pady=(0, 2))
 
-        # Results + Inspector PanedWindow
+    def _build_results_and_inspector(self, right: ttk.Frame) -> None:
         self.vpane = ttk.PanedWindow(right, orient="vertical")
         self.vpane.pack(fill="both", expand=True)
 
@@ -520,7 +324,6 @@ class SimilaritySearch(Tool):
             send_menu.add_command(label=label, command=lambda t=tid: self._send_selected_to(t))
         m.add_cascade(label="Send to", menu=send_menu)
 
-        # Bottom inspector
         self.preview_box = ttk.Frame(self.vpane)
         self.inspect_nb = ttk.Notebook(self.preview_box)
         self.inspect_nb.pack(fill="both", expand=True)
@@ -553,11 +356,6 @@ class SimilaritySearch(Tool):
         self.inspect_nb.add(prev_tab, text="Document Preview")
         self.viewer = PageViewer(prev_tab, self.app, show_toolbar=True, max_pages=10)
         self.viewer.pack(fill="both", expand=True)
-
-        self._apply_preview_setting()
-        self._show_sources()
-        self._refresh_recent_menu()
-        self._refresh_cache_btn()
 
     def _store_var(self, key: str, v: tk.Variable) -> None:
         try:
@@ -651,14 +449,13 @@ class SimilaritySearch(Tool):
             self.accept_files([path])
 
     def add_files(self) -> None:
-        exts = " ".join(f"*{e}" for e in supported_extensions())
-        paths = filedialog.askopenfilenames(
+        self.pick_files_into(
+            supported_extensions(),
+            self.accept_files,
             title="Add files to index",
-            initialdir=self.input_dir(),
-            filetypes=[("Supported documents & images", exts), ("All", "*.*")],
+            type_label="Supported documents & images",
+            file_dialog=filedialog,
         )
-        if paths:
-            self.accept_files(list(paths))
 
     def add_pasted_text(self) -> None:
         self._paste_seq += 1
@@ -765,6 +562,80 @@ class SimilaritySearch(Tool):
         dlg = ChangedFilesDialog(self.frame, changed, self)
         return dlg.chosen, dlg.cancelled
 
+    def _resolve_changed_policy(self, changed: list[ChangedFile]) -> tuple[list[str], list[CachedDoc]] | None:
+        policy = self.get("on_file_changed") or "ask"
+        if policy == "auto":
+            return [cf.path for cf in changed], []
+        if policy == "keep":
+            docs: list[CachedDoc] = []
+            for cf in changed:
+                cf.cached_doc.origin = "cached"
+                docs.append(cf.cached_doc)
+            return [], docs
+        chosen, cancelled = self._ask_changed_files(changed)
+        if cancelled:
+            return None
+        chosen_set = {norm_path(p) for p in chosen}
+        to_ocr, cached = [], []
+        for cf in changed:
+            if cf.norm_path in chosen_set:
+                to_ocr.append(cf.path)
+            else:
+                cf.cached_doc.origin = "cached"
+                cached.append(cf.cached_doc)
+        return to_ocr, cached
+
+    def _plan_index_files(self, files: list[Path], cfg: ocr.OcrConfig, force: bool) -> tuple[list[CachedDoc], list[str], int] | None:
+        if force:
+            return [], [str(f) for f in files], 0
+        ocr_sig = ocr_config_signature(cfg)
+        check_sig = bool(self.get("reocr_on_cfg_change"))
+        plan = classify_files(files, self.store, ocr_sig=ocr_sig, check_ocr_sig=check_sig)
+        plan_cached = list(plan.cached)
+        to_ocr = list(plan.new_files)
+        if plan.changed:
+            resolved = self._resolve_changed_policy(plan.changed)
+            if resolved is None:
+                return None
+            add_ocr, add_cached = resolved
+            to_ocr.extend(add_ocr)
+            plan_cached.extend(add_cached)
+        return plan_cached, to_ocr, plan.reused_count
+
+    def _apply_indexed_docs(
+        self,
+        fresh_docs: list[CachedDoc],
+        plan_cached: list[CachedDoc],
+        reused_count: int,
+        include_cached: bool,
+        then_search: bool,
+    ) -> None:
+        merged: dict[str, CachedDoc] = {}
+        if include_cached:
+            for d in self.store.all_docs(existing_only=True):
+                merged[d.norm_path] = d
+        for d in plan_cached:
+            merged[d.norm_path] = d
+        for d in fresh_docs:
+            merged[d.norm_path] = d
+        for k, d in self.pasted_docs.items():
+            merged[k] = d
+        self.active_docs = merged
+        self._invalidate_index()
+        self._refresh_cache_btn()
+
+        err_count = sum(1 for d in fresh_docs if d.error)
+        msg = (
+            f"{len(self.active_docs)} doc(s) ready "
+            f"({len(plan_cached)} cached{f', {reused_count} reused' if reused_count else ''}, "
+            f"{len(fresh_docs)} OCR'd{f', {err_count} error(s)' if err_count else ''})."
+        )
+        if self.built:
+            self.summary.configure(text=msg)
+        self.log(msg, "warn" if err_count else "ok")
+        if then_search and self._has_query():
+            self.run_search()
+
     def index_sources(self, then_search: bool = False, force: bool = False) -> None:
         files = self._collect_target_files()
         include_cached = bool(self.get("include_all_cached"))
@@ -773,68 +644,12 @@ class SimilaritySearch(Tool):
             return
 
         cfg = ocr.OcrConfig.from_settings(self.settings)
-        ocr_sig = ocr_config_signature(cfg)
-        check_sig = bool(self.get("reocr_on_cfg_change"))
-
-        if force:
-            plan_cached: list[CachedDoc] = []
-            to_ocr = [str(f) for f in files]
-            reused_count = 0
-        else:
-            plan = classify_files(files, self.store, ocr_sig=ocr_sig, check_ocr_sig=check_sig)
-            plan_cached = list(plan.cached)
-            reused_count = plan.reused_count
-            to_ocr = list(plan.new_files)
-
-            if plan.changed:
-                policy = self.get("on_file_changed") or "ask"
-                if policy == "auto":
-                    to_ocr.extend(cf.path for cf in plan.changed)
-                elif policy == "keep":
-                    for cf in plan.changed:
-                        cf.cached_doc.origin = "cached"
-                        plan_cached.append(cf.cached_doc)
-                else:
-                    chosen, cancelled = self._ask_changed_files(plan.changed)
-                    if cancelled:
-                        return
-                    chosen_set = {norm_path(p) for p in chosen}
-                    for cf in plan.changed:
-                        if cf.norm_path in chosen_set:
-                            to_ocr.append(cf.path)
-                        else:
-                            cf.cached_doc.origin = "cached"
-                            plan_cached.append(cf.cached_doc)
-
-        def finish(fresh_docs: list[CachedDoc]) -> None:
-            merged: dict[str, CachedDoc] = {}
-            if include_cached:
-                for d in self.store.all_docs(existing_only=True):
-                    merged[d.norm_path] = d
-            for d in plan_cached:
-                merged[d.norm_path] = d
-            for d in fresh_docs:
-                merged[d.norm_path] = d
-            for k, d in self.pasted_docs.items():
-                merged[k] = d
-            self.active_docs = merged
-            self._invalidate_index()
-            self._refresh_cache_btn()
-
-            err_count = sum(1 for d in fresh_docs if d.error)
-            msg = (
-                f"{len(self.active_docs)} doc(s) ready "
-                f"({len(plan_cached)} cached{f', {reused_count} reused' if reused_count else ''}, "
-                f"{len(fresh_docs)} OCR'd{f', {err_count} error(s)' if err_count else ''})."
-            )
-            if self.built:
-                self.summary.configure(text=msg)
-            self.log(msg, "warn" if err_count else "ok")
-            if then_search and self._has_query():
-                self.run_search()
-
+        planned = self._plan_index_files(files, cfg, force)
+        if planned is None:
+            return
+        plan_cached, to_ocr, reused_count = planned
         if not to_ocr:
-            finish([])
+            self._apply_indexed_docs([], plan_cached, reused_count, include_cached, then_search)
             return
 
         opts = ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=False, deskew=cfg.deskew)
@@ -857,7 +672,7 @@ class SimilaritySearch(Tool):
             work,
             f"OCR & indexing {len(to_ocr)} file(s)",
             tool=self.id,
-            on_done=finish,
+            on_done=lambda fresh: self._apply_indexed_docs(fresh, plan_cached, reused_count, include_cached, then_search),
             on_error=lambda m: error(self.frame, f"Indexing failed: {m}"),
             serial_key="similarity_search.index",
         )
@@ -963,14 +778,14 @@ class SimilaritySearch(Tool):
     def _grab_clipboard_image() -> Image.Image | None:
         try:
             data = ImageGrab.grabclipboard()
-        except Exception:
+        except (OSError, ValueError, RuntimeError, tk.TclError):
             return None
         if isinstance(data, Image.Image):
             return data
         if isinstance(data, list) and data and str(data[0]).lower().endswith(_IMAGE_CLIP_EXTS):
             try:
                 return Image.open(data[0])
-            except Exception:
+            except (OSError, ValueError):
                 return None
         return None
 
@@ -978,8 +793,7 @@ class SimilaritySearch(Tool):
     def _schedule_live_search(self) -> None:
         if not self.built or not self.get("live_search") or self.query_files:
             return
-        if self._live_after:
-            self.app.root.after_cancel(self._live_after)
+        safe_after_cancel(self.app.root, self._live_after)
         self._live_after = self.app.root.after(260, self._run_live_if_ready)
 
     def _run_live_if_ready(self) -> None:
@@ -1047,15 +861,6 @@ class SimilaritySearch(Tool):
                 info(self.frame, "Add files, folders, or pasted text to search first.")
             return
 
-        if not self.query_files:
-            raw_q = self.query_text.get("1.0", "end-1c")
-            if not raw_q.strip():
-                if not live:
-                    info(self.frame, "Type a query, or pick a file / folder / clipboard image.")
-                return
-            if not live:
-                self._remember_query(raw_q)
-
         opts = self._search_options()
         corpus = list(self.active_docs.values())
         if self._corpus_index is None:
@@ -1063,42 +868,46 @@ class SimilaritySearch(Tool):
         idx = self._corpus_index
 
         if not self.query_files:
-            def work(_job):
-                return search_documents(corpus, raw_q, opts, index=idx)
+            self._run_text_search(corpus, idx, opts, live)
+        else:
+            self._run_file_search(corpus, opts)
 
-            self.app.jobs.submit(
-                work,
-                "Searching",
-                tool=self.id,
-                on_done=self._show_hits,
-                on_error=lambda m: error(self.frame, str(m)),
-                serial_key="similarity_search.find",
-            )
+    def _run_text_search(self, corpus: list[CachedDoc], idx: CorpusIndex, opts: SearchOptions, live: bool) -> None:
+        raw_q = self.query_text.get("1.0", "end-1c")
+        if not raw_q.strip():
+            if not live:
+                info(self.frame, "Type a query, or pick a file / folder / clipboard image.")
             return
+        if not live:
+            self._remember_query(raw_q)
 
-        # Querying with file(s) or folder(s): classify & OCR any uncached query files cleanly first
+        self.app.jobs.submit(
+            lambda _job: search_documents(corpus, raw_q, opts, index=idx),
+            "Searching",
+            tool=self.id,
+            on_done=self._show_hits,
+            on_error=lambda m: error(self.frame, str(m)),
+            serial_key="similarity_search.find",
+        )
+
+    def _run_file_search(self, corpus: list[CachedDoc], opts: SearchOptions) -> None:
         cfg = ocr.OcrConfig.from_settings(self.settings)
         ocr_sig = ocr_config_signature(cfg)
-        qplan = classify_files(self.query_files, self.store, ocr_sig=ocr_sig, check_ocr_sig=bool(self.get("reocr_on_cfg_change")))
+        qplan = classify_files(
+            self.query_files,
+            self.store,
+            ocr_sig=ocr_sig,
+            check_ocr_sig=bool(self.get("reocr_on_cfg_change")),
+        )
         q_cached = list(qplan.cached)
         q_to_ocr = list(qplan.new_files)
-
         if qplan.changed:
-            policy = self.get("on_file_changed") or "ask"
-            if policy == "auto":
-                q_to_ocr.extend(cf.path for cf in qplan.changed)
-            elif policy == "keep":
-                q_cached.extend(cf.cached_doc for cf in qplan.changed)
-            else:
-                chosen, cancelled = self._ask_changed_files(qplan.changed)
-                if cancelled:
-                    return
-                cset = {norm_path(p) for p in chosen}
-                for cf in qplan.changed:
-                    if cf.norm_path in cset:
-                        q_to_ocr.append(cf.path)
-                    else:
-                        q_cached.append(cf.cached_doc)
+            resolved = self._resolve_changed_policy(qplan.changed)
+            if resolved is None:
+                return
+            add_ocr, add_cached = resolved
+            q_to_ocr.extend(add_ocr)
+            q_cached.extend(add_cached)
 
         read_opts = ReadOptions(ocr=cfg.enabled, rotate=cfg.autorotate, mrz=False, deskew=cfg.deskew)
         reader_fn = self._reader_fn
@@ -1117,8 +926,7 @@ class SimilaritySearch(Tool):
                 if q_to_ocr
                 else []
             )
-            qdocs = q_cached + fresh
-            return search_by_documents(corpus, qdocs, opts, exclude_self=True)
+            return search_by_documents(corpus, q_cached + fresh, opts, exclude_self=True)
 
         self.app.jobs.submit(
             work_files,
@@ -1414,12 +1222,8 @@ class SimilaritySearch(Tool):
         self._refresh_cache_btn()
 
     def on_close(self) -> None:
-        if self._live_after:
-            try:
-                self.app.root.after_cancel(self._live_after)
-            except Exception:
-                pass
-            self._live_after = None
+        safe_after_cancel(self.app.root, self._live_after)
+        self._live_after = None
         self.store.close()
 
     def keys(self) -> dict:
