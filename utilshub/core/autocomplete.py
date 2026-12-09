@@ -768,6 +768,7 @@ def builtin_fields() -> list[FieldDef]:
                  description="Free text: shortcuts such as nr → No response."),
         FieldDef("visa.log_note", "Contact log: note", visa, mode="text", shortcuts=dict(NOTE_SHORTCUTS)),
         FieldDef("docpacker.name", "Cover page: full name", dp),
+        FieldDef("docpacker.nationality", "Cover page: nationality", dp, keywords=list(NATIONALITIES)),
         FieldDef("docpacker.phone", "Cover page: phone / WhatsApp", dp, sensitive=True, default_enabled=False),
         FieldDef("cv_sorter.nationality", "CV Sorter: nationality", "CV Sorter", keywords=list(NATIONALITIES)),
         FieldDef("workflows.name", "Workflow: name", "Workflows"),

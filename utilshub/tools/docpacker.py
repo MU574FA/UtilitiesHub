@@ -19,6 +19,7 @@ from ..core.dates import parse_any_date
 from ..core.doctypes import CheckContext, DocType, default_doctypes, run_check
 from ..core.fileops import resolve_target
 from ..core.mrz import looks_like_passport
+from ..core.nationality import detect_nationality_from_documents, normalize_nationality
 from ..core.pdfops import AssembleOptions, Piece, assemble
 from ..core.readers import DocInfo, ReadOptions, read_document, supported_extensions
 from ..core.schema import Opt
@@ -28,6 +29,7 @@ from ..core.textutil import format_page_ranges, parse_page_ranges
 from ..core.textutil import slugify
 from ..ui.autocomplete import attach as autocomplete
 from ..ui.date_fetch import DateFetchDropdown
+from ..ui.nationality_fetch import NationalityFetchDropdown
 from ..ui.thumbs import ThumbGrid, ThumbItem
 from ..ui.viewer import PageViewer
 from ..ui.visa_dialogs import show_candidate_info_popup
@@ -110,6 +112,9 @@ class DocPacker(Tool):
             Opt("docpacker.visa_days", 90, "Visa duration (days)", "int", min=1, max=3650,
                 section="Documents & checks",
                 help="Total visa days used to calculate remaining visa days between today and the expected joining date (default 90)."),
+            Opt("docpacker.detect_nationality", True, "Detect nationality automatically", "bool",
+                section="Documents & checks",
+                help="Automatically detect candidate nationality from loaded documents (passport MRZ, visas, CVs) and candidate sheets."),
             Opt("docpacker.info_sources", [], "Candidate info sheets (multi-file, multi-sheet, multi-column)",
                 "record", editor="candidate_sheets", section="Candidate info",
                 help="Add multiple Excel/CSV files and choose which sheets and columns to search dynamically."),
@@ -128,7 +133,7 @@ class DocPacker(Tool):
             Opt("docpacker.output_subfolder", "", "Sub-folder for each package", "str", section="Package",
                 help="Created inside the folder above. Any field, e.g. {surname} or {year}/{name}. Empty = none."),
             Opt("docpacker.output_name", "{name} - package", "Package file name", "str", section="Package",
-                help="{name} {surname} {joining} {visa_remaining} {phone} {date} and your custom fields, e.g. {name} - {passport_no}"),
+                help="{name} {surname} {nationality} {joining} {visa_remaining} {phone} {date} and your custom fields, e.g. {name} - {passport_no}"),
             Opt("docpacker.parts_folder", "", "Also save every document as its own PDF in folder", "str", section="Package",
                 help="Relative to the folder above, e.g. {name}/documents. Empty = only the one package."),
             Opt("docpacker.parts_name", "{doctype}", "Name of those separate files", "str", section="Package",
@@ -154,7 +159,7 @@ class DocPacker(Tool):
                      "recognised on its own and neighbouring pages of one type become one document."),
             Opt("docpacker.cover", True, "Add a cover page", "bool", section="Cover page"),
             Opt("docpacker.cover_title", "Document package - {name}", "Title", "str", section="Cover page",
-                help="{name} {surname} {joining} {visa_remaining} {phone} {date} {count} (documents) and your custom fields. Arabic is fine."),
+                help="{name} {surname} {nationality} {joining} {visa_remaining} {phone} {date} {count} (documents) and your custom fields. Arabic is fine."),
             Opt("docpacker.cover_lines", ["{date}"], "Lines under the title (one per line)", "list", section="Cover page",
                 help="e.g. Passport no: {passport_no} • A line whose fields are all empty is left out."),
             Opt("docpacker.cover_checklist", True, "Show the checklist of documents", "bool", section="Cover page"),
@@ -179,6 +184,7 @@ class DocPacker(Tool):
         self._load_types()
         self.settings.subscribe("docpacker.doctypes", lambda k, v: self._types_changed())
         self.name_var, self.join_var = tk.StringVar(), tk.StringVar()
+        self.nat_var = tk.StringVar()
         self.visa_rem_var = tk.StringVar(value="Visa: —")
         self.phone_var = tk.StringVar()
         self.wa_note_var = tk.StringVar(value="")
@@ -367,11 +373,16 @@ class DocPacker(Tool):
         if hasattr(self, "_join_fetch") and self._join_fetch is not None:
             self._join_fetch.hide(destroy=True)
             self._join_fetch = None
+        if hasattr(self, "_nat_fetch") and self._nat_fetch is not None:
+            self._nat_fetch.hide(destroy=True)
+            self._nat_fetch = None
         for w in self.custom_host.winfo_children():
             w.destroy()
         self.custom_vars = {}
         cells: list[tuple[str, tk.StringVar, str, str]] = [        # label, variable, autocomplete id, tooltip
             ("Full name", self.name_var, "docpacker.name", "Placeholder: {name}"),
+            ("Nationality", self.nat_var, "docpacker.nationality",
+             "Placeholder: {nationality} • Paste text/MRZ/country to auto-fetch (Ctrl+Space), or click 🌍 to detect from documents & candidate sheet"),
             ("Joining date (DD-Mon-YYYY)", self.join_var, "",
              "Placeholder: {joining} • Paste any copied text or message with dates to auto-detect and pick from the dropdown (Ctrl+Space)"),
             ("Phone", self.phone_var, "docpacker.phone", "Placeholder: {phone}")]
@@ -398,8 +409,18 @@ class DocPacker(Tool):
                         "Remaining visa days = Visa duration (Settings > Doc Packer) − days from today to expected joining date. Placeholder: {visa_remaining}")
             else:
                 ttk.Label(cell, text=label, style="Muted.TLabel").pack(anchor="w")
-            e = ttk.Entry(cell, textvariable=var)
-            e.pack(fill="x")
+            if var is self.nat_var:
+                row_f = ttk.Frame(cell)
+                row_f.pack(fill="x")
+                e = ttk.Entry(row_f, textvariable=var)
+                e.pack(side="left", fill="x", expand=True)
+                det_btn = ttk.Button(row_f, text="🌍", width=3, style="Tiny.TButton", command=self.detect_nationality_now)
+                det_btn.pack(side="right", padx=(3, 0))
+                Tooltip(det_btn, "Detect / fetch nationality from loaded documents and candidate sheets")
+                self._nat_fetch = NationalityFetchDropdown(self.app, e, self.nat_var)
+            else:
+                e = ttk.Entry(cell, textvariable=var)
+                e.pack(fill="x")
             if var is self.join_var:
                 self._join_fetch = DateFetchDropdown(
                     self.app, e, self.join_var,
@@ -412,6 +433,7 @@ class DocPacker(Tool):
         if not getattr(self, "_phone_traced", False):
             self._phone_traced = True
             self.phone_var.trace_add("write", lambda *_: self._wa_prune())
+            self.nat_var.trace_add("write", lambda *_: (self._ai_prune(), self._wa_prune()))
         if keys:
             rows = (len(cells) + cols - 1) // cols
             ttk.Button(self.custom_host, text="Fields…", style="Tiny.TButton",
@@ -448,7 +470,9 @@ class DocPacker(Tool):
         name = self.name_var.get().strip()
         visa_days = max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90))
         rem, _gap = self.visa_remaining()
+        nat_var = getattr(self, "nat_var", None)
         out = {"name": name, "surname": name.split()[-1] if name else "",
+               "nationality": nat_var.get().strip() if nat_var is not None else "",
                "joining": self.join_var.get().strip(), "phone": self.phone_var.get().strip(),
                "date": dt.date.today().isoformat(),
                "visa_remaining": "" if rem is None else str(rem), "visa_days": str(visa_days)}
@@ -542,6 +566,8 @@ class DocPacker(Tool):
     def _var_for(self, key: str) -> tk.StringVar | None:
         if key == "name":
             return self.name_var
+        if key == "nationality":
+            return getattr(self, "nat_var", None)
         if key == "joining":
             return self.join_var
         if key == "phone":
@@ -562,11 +588,52 @@ class DocPacker(Tool):
         self._ai_note()
 
     def _ai_note(self) -> None:
-        names = {"name": "Full name"}
+        names = {"name": "Full name", "nationality": "Nationality"}
         for label, k in custom_keys(self._custom_labels()).items():
             names[k] = label
         self.ai_note_var.set("✨ Filled by the AI - please check: " + ", ".join(
             f"{names.get(k, k)} = {v}" for k, v in self.ai_filled.items()) if self.ai_filled else "")
+
+    def _package_docs_for_detection(self) -> list[tuple[str, str, bool]]:
+        docs: list[tuple[str, str, bool]] = []
+        for e in self.entries.values():
+            if e.info is None or e.info.error or e.dtype == EXCLUDED or e.is_part or not e.info.text.strip():
+                continue
+            t = self._type(e.dtype)
+            label = t.name if t else e.name
+            is_pp = bool(e.dtype == "passport" or looks_like_passport(e.info.text))
+            docs.append((label, e.info.text, is_pp))
+        docs.sort(key=lambda d: not d[2])
+        return docs
+
+    def _passport_no_hint(self) -> str:
+        for label, key in custom_keys(self._custom_labels()).items():
+            if "passport" in key:
+                var = self.custom_vars.get(label)
+                if var and var.get().strip():
+                    return var.get().strip()
+        return ""
+
+    def detect_nationality_now(self, *, auto: bool = False) -> str:
+        """Detect nationality from loaded documents (passports first) with candidate-sheet fetch fallback."""
+        if auto and self.nat_var.get().strip():
+            return self.nat_var.get().strip()
+        docs = self._package_docs_for_detection()
+        name = self.name_var.get().strip()
+        pp = self._passport_no_hint()
+        sources = self.candidate_sheet_sources()
+        det = detect_nationality_from_documents(docs, name=name, passport_no=pp, sheet_sources=sources)
+        nat = det["nationality"]
+        if nat:
+            self.nat_var.set(nat)
+            src = det["source"] or "documents"
+            self.log(f"Detected nationality: {nat} ({src})", "info")
+            if not auto:
+                self.app.notify(f"Detected nationality: {nat} ({src})", "ok")
+            return nat
+        if not auto:
+            info_box(self.frame, "No nationality could be detected from the loaded documents or candidate sheets.")
+        return ""
 
     def autofill_cover(self, auto: bool = False) -> None:
         """Fill EMPTY cover boxes from the documents (name, custom fields) - modes: Settings > AI > cover values."""
@@ -590,6 +657,9 @@ class DocPacker(Tool):
         asks: list[FieldAsk] = []
         if not self.name_var.get().strip():
             asks.append(FieldAsk("name", "Full name of the applicant (the person the documents are about)"))
+        nat_var = getattr(self, "nat_var", None)
+        if nat_var is not None and not nat_var.get().strip():
+            asks.append(FieldAsk("nationality", "Nationality of the applicant (canonical demonym, e.g. Indian, Pakistani)"))
         for label, key in custom_keys(self._custom_labels()).items():
             var = self.custom_vars.get(label)
             if var is not None and not var.get().strip():
@@ -598,7 +668,16 @@ class DocPacker(Tool):
             if not auto:
                 info_box(self.frame, "All cover boxes already have a value - nothing to fill.")
             return
-        rules_values = {"name": self._folder_name_guess(next(iter(self.entries), ""))}
+        nat_det = detect_nationality_from_documents(
+            docs,
+            name=self.name_var.get().strip(),
+            passport_no=self._passport_no_hint(),
+            sheet_sources=self.candidate_sheet_sources(),
+        )
+        rules_values = {
+            "name": self._folder_name_guess(next(iter(self.entries), "")),
+            "nationality": nat_det["nationality"],
+        }
         require = self.settings.get_bool("ai.require_grounding", True)
         pairs = [(n, t) for n, t, _pp in sorted(docs, key=lambda d: not d[2])]        # passports first
 
@@ -758,6 +837,8 @@ class DocPacker(Tool):
                     self.split_entry(e, [(None, pages) for _tid, pages in groups])
                     self.log(f"{e.name}: split into {len(groups)} documents", "info")
         self.recheck()
+        if self.settings.get_bool("docpacker.detect_nationality", True) and not self.nat_var.get().strip():
+            self.detect_nationality_now(auto=True)
         if self.get("ai_autofill"):
             self.autofill_cover(auto=True)
         self._wa_split_next()
@@ -785,7 +866,7 @@ class DocPacker(Tool):
 
     def wa_field_choices(self) -> list[tuple[str, str]]:
         """The boxes a WhatsApp message can fill."""
-        out = [("name", "Full name"), ("joining", "Joining date"), ("phone", "Phone")]
+        out = [("name", "Full name"), ("nationality", "Nationality"), ("joining", "Joining date"), ("phone", "Phone")]
         return out + [(k, label) for label, k in custom_keys(self._custom_labels()).items()]
 
     def wa_current(self, key: str) -> str:
@@ -877,7 +958,7 @@ class DocPacker(Tool):
         self._wa_note()
 
     def _wa_note(self) -> None:
-        names = {"name": "Full name", "joining": "Joining date", "phone": "Phone"}
+        names = {"name": "Full name", "nationality": "Nationality", "joining": "Joining date", "phone": "Phone"}
         for label, k in custom_keys(self._custom_labels()).items():
             names[k] = label
         self.wa_note_var.set("💬 Taken from WhatsApp - please check: " + ", ".join(
@@ -1178,7 +1259,9 @@ class DocPacker(Tool):
     def _reset_fields(self) -> None:
         if hasattr(self, "_join_fetch") and self._join_fetch is not None:
             self._join_fetch.hide()
-        for var in (self.name_var, self.join_var, self.phone_var, *self.custom_vars.values()):
+        if hasattr(self, "_nat_fetch") and self._nat_fetch is not None:
+            self._nat_fetch.hide()
+        for var in (self.name_var, self.nat_var, self.join_var, self.phone_var, *self.custom_vars.values()):
             var.set("")
         self.ai_filled.clear()
         self.wa_filled.clear()
@@ -1187,7 +1270,7 @@ class DocPacker(Tool):
 
     def clear(self) -> None:
         files, skipped = self._files_to_delete()
-        has_fields = any(v.get().strip() for v in (self.name_var, self.join_var, self.phone_var,
+        has_fields = any(v.get().strip() for v in (self.name_var, self.nat_var, self.join_var, self.phone_var,
                                                    *self.custom_vars.values()))
         if not (self.entries or files or has_fields):
             return
@@ -1443,11 +1526,25 @@ class DocPacker(Tool):
         if not name:
             info_box(self.frame, "Type the candidate's name first.")
             return
+        def apply_hit(hit) -> None:
+            fmap = hit.field_map()
+            filled = []
+            for key, var in (("name", self.name_var), ("nationality", self.nat_var), ("phone", self.phone_var)):
+                val = fmap.get(key, "")
+                if key == "nationality" and val:
+                    val = normalize_nationality(val)
+                if val and not var.get().strip():
+                    var.set(val)
+                    filled.append(key)
+            if filled:
+                self.app.notify("Filled from candidate sheet: " + ", ".join(filled), "ok")
+
         show_candidate_info_popup(
             self.frame,
             self.app,
             name,
             settings_tool_id=self.id,
+            on_apply=apply_hit,
             sources=sources,
         )
 
@@ -1576,6 +1673,10 @@ class DocPacker(Tool):
     # ------------------------------------------------------------------ report
     def report_text(self) -> str:
         lines = [f"Package report - {self.name_var.get().strip() or 'unnamed'}  ({dt.date.today().isoformat()})", ""]
+        nat_var = getattr(self, "nat_var", None)
+        nat_str = nat_var.get().strip() if nat_var is not None else ""
+        if nat_str:
+            lines.append(f"Nationality: {nat_str}")
         joining_str = self.join_var.get().strip()
         if joining_str:
             visa_days = max(1, int(self.settings.get_int("docpacker.visa_days", 90) or 90))

@@ -154,7 +154,7 @@ dlg.use_for("position", "Position", "position is Site Engineer")
 check("a custom field is filled from a message", dp.custom_vars["Position"].get() == "position is Site Engineer")
 check("every WhatsApp-filled value is listed", {"joining", "name", "phone", "position"} <= set(dp.wa_filled))
 choices = [k for k, _l in dp.wa_field_choices()]
-check("name, joining, phone and custom fields can be filled", choices[:3] == ["name", "joining", "phone"] and "position" in choices)
+check("name, nationality, joining, phone and custom fields can be filled", choices[:4] == ["name", "nationality", "joining", "phone"] and "position" in choices)
 
 # ------------------------------------------------------------------ chat rendering, search, person choice
 dlg.render_chat()

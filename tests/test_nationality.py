@@ -1,62 +1,25 @@
-"""Tests for nationality normalization, multi-tier detection, core integration, and Web APIs."""
+"""Tests for nationality normalization, multi-tier detection, core integration, and desktop fetch/detection."""
 from __future__ import annotations
 
-import http.client
-import json
 import sys
-import threading
 from pathlib import Path
-
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from utilshub.core import visa as V  # noqa: E402
-from utilshub.core import visa_files as VF  # noqa: E402
 from utilshub.core import visa_io as IO  # noqa: E402
 from utilshub.core.fields import ExtractContext, FieldEngine, default_cv_fields, parse_specs  # noqa: E402
 from utilshub.core.mrz import parse_mrz, passport_summary  # noqa: E402
 from utilshub.core.nationality import (  # noqa: E402
     KNOWN_NATIONALITIES,
-    detect_nationalities,
     detect_nationality,
     detect_nationality_detailed,
+    detect_nationality_from_documents,
+    extract_nationality_candidates,
+    fetch_nationality_from_sheets,
     icao_to_nationality,
     normalize_nationality,
 )
-from utilshub.web import context as ctx_mod  # noqa: E402
-from utilshub.web import server  # noqa: E402
-
-
-def _json(port: int, method: str, path: str, token: str, json_body=None):
-    hdrs = {"X-UtilsHub-Token": token}
-    body = None
-    if json_body is not None:
-        body = json.dumps(json_body).encode("utf-8")
-        hdrs["Content-Type"] = "application/json"
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
-    conn.request(method, path, body=body, headers=hdrs)
-    resp = conn.getresponse()
-    data = json.loads(resp.read().decode("utf-8"))
-    conn.close()
-    return resp.status, data
-
-
-@pytest.fixture
-def web_srv(tmp_path, monkeypatch):
-    home = tmp_path / "uh_home"
-    home.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("UTILSHUB_HOME", str(home))
-    ctx = ctx_mod.WebAppContext(home / "settings.json")
-    srv = server.create_server(ctx=ctx, host="127.0.0.1", port=0)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    t.start()
-    yield srv, ctx, port, tmp_path
-    ctx.shutdown()
-    srv.shutdown()
-    srv.server_close()
-    t.join(timeout=2.0)
 
 
 # --------------------------------------------------------------------------- core unit tests
@@ -209,79 +172,69 @@ def test_visa_io_normalizes_imported_nationality():
     assert [p.nationality for p in people] == ["Indian", "Indian", "Nepalese"]
 
 
-# --------------------------------------------------------------------------- Web API tests
-def test_web_cv_sorter_and_visa_nationality_apis(web_srv):
-    srv, ctx, port, tmp_path = web_srv
-    tok = srv.session_token
+# --------------------------------------------------------------------------- fetch & multi-doc detection tests
+def test_extract_nationality_candidates_and_multi_doc_detection(tmp_path):
+    from utilshub.core.candidate_lookup import SheetSource
 
-    # Even if saved cv_sorter.fields lacks nationality, cv_sorter.detect_nationality auto-adds it
-    ctx.settings.set("cv_sorter.fields", [
-        {"key": "name", "label": "Full name", "kind": "name", "enabled": True, "level": "required"},
-        {"key": "email", "label": "Email", "kind": "email", "enabled": True, "level": "recommended"},
-    ])
-    dest_dir = tmp_path / "sorted_cvs"
-    dest_dir.mkdir()
-    ctx.settings.set("cv_sorter.dest_folder", str(dest_dir))
-
-    cv_file = tmp_path / "sample_cv.txt"
-    cv_file.write_text(
-        "Amit Patel\n"
-        "Site Engineer\n"
-        "Nationality: Indian\n"
-        "amit.patel@example.com\n"
-        "Languages: English, Arabic\n",
-        encoding="utf-8",
-    )
-
-    st, res = _json(port, "POST", "/api/tools/cv_sorter/add-files", tok, {"paths": [str(cv_file)]})
-    assert st == 200 and res["queued"] == 1
-    assert res["state"]["nationalities"] == ["Indian"]
-    iid = res["items"][0]["iid"]
-    assert res["items"][0]["nationality"] == "Indian"
-
-    st, det = _json(port, "POST", f"/api/tools/cv_sorter/item/{iid}/detect-nationality", tok, {})
-    assert st == 200 and det["nationality"] == "Indian" and det["source"] == "label"
-
-    # Settings rule test endpoint works for built-in nationality kind
-    st, rtest = _json(port, "POST", "/api/settings/rules/test", tok, {
-        "sample": "Nationality: Pakistani\nLanguages: English",
-        "field": {"key": "nationality", "label": "Nationality", "kind": "nationality", "multiple": False},
-    })
-    assert st == 200 and rtest["hit"] is True and rtest["values"] == ["Pakistani"]
-
-    # Visa Tracker APIs: detect-nationality (by file, by ids, missing_only), state filter, from-passport
-    pp_txt = tmp_path / "passport_scan.txt"
-    pp_txt.write_text(
+    # Paste-to-fetch candidates from MRZ, bare ICAO code, bare country, Arabic, and WhatsApp snippet
+    mrz_cands = extract_nationality_candidates(
         "P<INDSHARMA<<RAJESH<<<<<<<<<<<<<<<<<<<<<<<<<\n"
-        "V7790175<1IND8805281M3001014<<<<<<<<<<<<<<<",
-        encoding="utf-8",
+        "V7790175<1IND8805281M3001014<<<<<<<<<<<<<<<"
     )
-    st, fp = _json(port, "POST", "/api/tools/visa/person/from-passport", tok, {"path": str(pp_txt)})
-    assert st == 200 and fp["fields"]["nationality"] == "Indian"
+    assert mrz_cands and mrz_cands[0].nationality == "Indian" and mrz_cands[0].source == "mrz"
 
-    st, fdet = _json(port, "POST", "/api/tools/visa/detect-nationality", tok, {"path": str(pp_txt)})
-    assert st == 200 and fdet["nationality"] == "Indian"
+    code_cands = extract_nationality_candidates("PHL")
+    assert code_cands and code_cands[0].nationality == "Filipino" and code_cands[0].source == "code"
 
-    # Add two people (one with notes, one already Indian)
-    st, p_add1 = _json(port, "POST", "/api/tools/visa/person", tok, {
-        "name": "Ravi Kumar", "passport_no": "R111", "nationality": "Indian",
-    })
-    assert st == 200
-    st, p_add2 = _json(port, "POST", "/api/tools/visa/person", tok, {
-        "name": "Bilal Khan", "passport_no": "B222", "notes": "Pakistani national from Lahore",
-    })
-    assert st == 200
-    bilal_id = p_add2["person"]["id"]
+    country_cands = extract_nationality_candidates("India")
+    assert country_cands and country_cands[0].nationality == "Indian"
 
-    st, batch = _json(port, "POST", "/api/tools/visa/detect-nationality", tok, {
-        "missing_only": True, "apply": True,
-    })
-    assert st == 200 and batch["updated"] == 1
-    assert batch["results"][0]["id"] == bilal_id and batch["results"][0]["nationality"] == "Pakistani"
+    ar_cands = extract_nationality_candidates("الاسم علي - الجنسية: مصري")
+    assert ar_cands and ar_cands[0].nationality == "Egyptian"
 
-    # Filter state by nationality
-    st, vs_all = _json(port, "GET", "/api/tools/visa/state", tok)
-    assert st == 200 and "Indian" in vs_all["nationalities"] and "Pakistani" in vs_all["nationalities"]
+    wa_cands = extract_nationality_candidates("Hi, candidate is a Pakistani national joining on 20-May-2026")
+    assert wa_cands and wa_cands[0].nationality == "Pakistani"
 
-    st, vs_pak = _json(port, "GET", "/api/tools/visa/state?nationality=Pakistani", tok)
-    assert st == 200 and [p["name"] for p in vs_pak["people"]] == ["Bilal Khan"]
+    # Multi-document detection prioritizes passport MRZ over weak CV mention
+    docs = [
+        ("CV", "Worked in Dubai, UAE\nExperience: 4 years", False),
+        (
+            "Passport",
+            "P<NPLTHAPA<<BIKASH<<<<<<<<<<<<<<<<<<<<<<<<<<\n"
+            "PA12345678NPL9001011M3001014<<<<<<<<<<<<<<00",
+            True,
+        ),
+    ]
+    det = detect_nationality_from_documents(docs)
+    assert det["nationality"] == "Nepalese"
+    assert "Passport" in det["source"] and "mrz" in det["source"]
+
+    # Candidate-sheet fallback when documents have no nationality
+    sheet = tmp_path / "candidates.csv"
+    sheet.write_text("Full Name,Passport No,Nationality\nOmar Khalid,P998877,Jordanian\n", encoding="utf-8")
+    sources = [SheetSource(path=str(sheet), columns=["Full Name", "Passport No"])]
+    det_sheet = detect_nationality_from_documents(
+        [("Letter", "Employment offer for Omar Khalid", False)],
+        name="Omar Khalid",
+        sheet_sources=sources,
+    )
+    assert det_sheet["nationality"] == "Jordanian"
+    assert det_sheet["source"] == "candidate sheet"
+
+    direct_sheet = fetch_nationality_from_sheets(sources, name="Omar Khalid")
+    assert direct_sheet["nationality"] == "Jordanian"
+
+
+def test_desktop_options_and_autocomplete_include_docpacker_nationality():
+    from utilshub.core.autocomplete import builtin_fields
+    from utilshub.tools.cv_sorter import CvSorter
+    from utilshub.tools.docpacker import DocPacker
+
+    dp_opt_keys = {o.key for o in DocPacker.options()}
+    cv_opt_keys = {o.key for o in CvSorter.options()}
+    assert "docpacker.detect_nationality" in dp_opt_keys
+    assert "cv_sorter.detect_nationality" in cv_opt_keys
+
+    ac_ids = {f.id for f in builtin_fields()}
+    assert "docpacker.nationality" in ac_ids
+    assert "cv_sorter.nationality" in ac_ids

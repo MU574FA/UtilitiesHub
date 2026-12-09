@@ -33,6 +33,7 @@ from ..core.fields import (
 from ..core.fileops import transfer
 from ..core.fuzzy import name_score, prep_name
 from ..core.history import HistoryLog
+from ..core.nationality import detect_nationality_detailed, fetch_nationality_from_sheets
 from ..core.pdfops import rotate_image_file, rotate_pdf_pages
 from ..core.readers import ReadOptions, read_document, supported_extensions
 from ..core.registry import NameRegistry
@@ -43,6 +44,7 @@ from ..core.templates import base_values, render_clipboard, render_filename, ren
 from ..core.textutil import parse_ext_list
 from ..core.watcher import FolderWatcher
 from ..ui.autocomplete import attach as autocomplete
+from ..ui.nationality_fetch import NationalityFetchDropdown
 from ..ui.cv_compare_dialog import CvCompareDialog
 from ..ui.viewer import PageViewer
 from ..ui.visa_dialogs import show_candidate_info_popup
@@ -114,6 +116,7 @@ class FieldForm(ttk.Frame):
         self.action_buttons: dict[str, ttk.Button] = {}
         self.row_note_labels: dict[str, ttk.Label] = {}
         self.row_note_frames: dict[str, ttk.Frame] = {}
+        self._nat_fetches: dict[str, NationalityFetchDropdown] = {}
         self._auto: dict[str, str] = {}              # mapped field key -> last value filled automatically
         self._busy = False
         self.columnconfigure(1, weight=1)
@@ -136,6 +139,8 @@ class FieldForm(ttk.Frame):
                 Tooltip(btn, tip)
                 self.action_buttons[s.key] = btn
             autocomplete(box, f"{ac_prefix}.{s.key}")
+            if s.key == "nationality" or s.kind == "nationality":
+                self._nat_fetches[s.key] = NationalityFetchDropdown(app, box, var)
             var.trace_add("write", lambda *_: self._changed())
             self.vars[s.key], self.boxes[s.key], self.labels[s.key] = var, box, lbl
             if s.kind == "map":
@@ -434,10 +439,10 @@ class ReviewDialog(tk.Toplevel):
         row_actions = {
             "name": ("👤", self.show_candidate_info, "Candidate info"),
             "phone": ("💬", self.search_whatsapp, "Search on WhatsApp"),
-            "nationality": ("🌍", self.detect_nationality_now, "Detect nationality from CV text"),
+            "nationality": ("🌍", self.detect_nationality_now, "Detect / fetch nationality (CV text + candidate sheet)"),
         }
         self.form = FieldForm(self.form_host, self.app, self.tool.specs(), item.candidates,
-                              self._refresh, row_actions=row_actions)
+                              self._refresh, ac_prefix="cv_sorter", row_actions=row_actions)
         self.form.pack(fill="x")
         self.title_lbl.configure(text=item.path.name)
         pend = sum(1 for i in self.tool.items.values() if i.status == "review")
@@ -495,7 +500,6 @@ class ReviewDialog(tk.Toplevel):
         """Detect nationality from the CV text (with candidate sheet fallback) and populate the field."""
         if not (self.item and self.form):
             return
-        from ..core.nationality import detect_nationality_detailed, normalize_nationality
 
         det = detect_nationality_detailed(self.item.text or "", include_weak=True)
         nat = det["nationality"]
@@ -505,15 +509,11 @@ class ReviewDialog(tk.Toplevel):
             name = self._first_field_value("name", "name")
             sources = self.tool.candidate_sheet_sources()
             if name and sources:
-                hits, _ = match_candidate_in_sources(sources, name=name, threshold=0.55, limit=3)
-                for h in hits:
-                    raw = h.field_map().get("nationality", "")
-                    if raw:
-                        nat = normalize_nationality(raw)
-                        if nat:
-                            cands = [nat]
-                            source = "candidate sheet"
-                            break
+                sheet_res = fetch_nationality_from_sheets(sources, name=name)
+                if sheet_res["nationality"]:
+                    nat = sheet_res["nationality"]
+                    cands = list(sheet_res["candidates"])
+                    source = sheet_res["source"]
         if nat:
             self.form.assign("nationality", nat)
             if "nationality" in self.form.boxes:
@@ -1092,6 +1092,8 @@ class CvSorter(Tool):
         specs = self.specs()
         ctx = ExtractContext.from_settings(s)
         reg = self.registry()
+        detect_nat = s.get_bool("cv_sorter.detect_nationality", True)
+        sheet_sources = self.candidate_sheet_sources() if detect_nat else []
 
         def work(job):
             info_ = read_document(path, cfg, opts)
@@ -1099,6 +1101,10 @@ class CvSorter(Tool):
             result = engine.extract_detailed(info_.text, path) if info_.text.strip() else None
             values = result.values if result else {}
             cand_name = (values.get("name") or [""])[0]
+            if detect_nat and not values.get("nationality") and cand_name and sheet_sources:
+                sheet_res = fetch_nationality_from_sheets(sheet_sources, name=cand_name)
+                if sheet_res["candidates"]:
+                    values["nationality"] = list(sheet_res["candidates"])
             reg_names: list[str] = []
             if cand_name and reg.enabled:
                 chk = reg.check(cand_name)

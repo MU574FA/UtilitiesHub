@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 _BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
@@ -477,3 +478,202 @@ def detect_nationalities(text: str, *, include_weak: bool = True) -> list[str]:
 def detect_nationality(text: str, *, include_weak: bool = True) -> str:
     """Return the best detected canonical nationality, or '' if none found."""
     return str(detect_nationality_detailed(text, include_weak=include_weak)["nationality"])
+
+
+@dataclass(frozen=True)
+class NationalityCandidate:
+    nationality: str
+    source: str
+    confidence: str
+    context: str = ""
+
+
+def _snippet_for(lines: list[str], nat: str, source: str) -> str:
+    """Return a short human-readable context line from `lines` matching `nat` / `source`."""
+    if not lines:
+        return ""
+    if source == "mrz":
+        for ln in lines:
+            if "<<" in ln and len(ln) >= 20:
+                return ln[:64]
+    if source == "label":
+        for ln in lines:
+            if _LABEL_RE.search(ln):
+                return ln[:64]
+    low = nat.casefold()
+    for ln in lines:
+        if low in ln.casefold():
+            return ln[:64]
+    for ln in lines:
+        if nat in _extract_known_from_chunk(ln):
+            return ln[:64]
+    return lines[0][:64]
+
+
+def extract_nationality_candidates(text: str) -> list[NationalityCandidate]:
+    """Extract selectable nationality candidates from pasted/typed text (messages, MRZ, snippets, country/code)."""
+    cleaned = _clean_text(text or "")
+    stripped = cleaned.strip()
+    if not stripped:
+        return []
+
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    out: list[NationalityCandidate] = []
+    seen: set[str] = set()
+
+    def _add(nat: str, source: str, conf: str, ctx: str = "") -> None:
+        if not nat or nat in seen:
+            return
+        seen.add(nat)
+        out.append(NationalityCandidate(nationality=nat, source=source, confidence=conf, context=ctx))
+
+    det = detect_nationality_detailed(cleaned, include_weak=True)
+    for i, cand in enumerate(det["candidates"]):
+        src = det["source"] if i == 0 else "text"
+        conf = det["confidence"] if i == 0 else "low"
+        _add(cand, src, conf, _snippet_for(lines, cand, src))
+
+    # Also catch bare ICAO codes (e.g. "IND", "PHL") or bare country names (e.g. "India", "Philippines")
+    # that weak-mode document detection intentionally skips when there is no location hint/comma.
+    if not out:
+        upper = stripped.upper()
+        if re.fullmatch(r"[A-Z<]{1,3}", upper):
+            mapped = icao_to_nationality(upper)
+            if mapped:
+                _add(mapped, "code", "high", stripped)
+        if not out:
+            for ln in lines:
+                if _BOILERPLATE_LINE_RE.search(ln) or _LANGUAGE_LINE_RE.search(ln):
+                    continue
+                for hit in _extract_known_from_chunk(ln):
+                    _add(hit, "text", "medium", ln[:64])
+        if not out:
+            # Check standalone 3-letter ICAO codes inside short pasted text (e.g. "Nationality IND")
+            for m in re.finditer(r"\b([A-Z]{3})\b", stripped):
+                mapped = icao_to_nationality(m.group(1))
+                if mapped:
+                    _add(mapped, "code", "medium", m.group(1))
+
+    return out
+
+
+def fetch_nationality_from_sheets(
+    sources,
+    *,
+    name: str = "",
+    passport_no: str = "",
+    threshold: float = 0.55,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Fetch canonical nationality candidate(s) from configured candidate sheet sources."""
+    if not sources or (not (name or "").strip() and not (passport_no or "").strip()):
+        return {"nationality": "", "candidates": [], "source": "", "confidence": ""}
+    try:
+        from .candidate_lookup import match_candidate_in_sources
+        hits, _ = match_candidate_in_sources(
+            sources,
+            name=(name or "").strip(),
+            passport_no=(passport_no or "").strip(),
+            threshold=threshold,
+            limit=limit,
+        )
+    except Exception:
+        return {"nationality": "", "candidates": [], "source": "", "confidence": ""}
+
+    cands: list[str] = []
+    for h in hits:
+        raw = h.field_map().get("nationality", "")
+        if raw:
+            nat = normalize_nationality(raw)
+            if nat and nat not in cands:
+                cands.append(nat)
+    primary = cands[0] if cands else ""
+    return {
+        "nationality": primary,
+        "candidates": cands,
+        "source": "candidate sheet" if primary else "",
+        "confidence": "medium" if primary else "",
+    }
+
+
+_SOURCE_RANK = {"mrz": 0, "label": 1, "phrase": 2, "text": 3}
+
+
+def detect_nationality_from_documents(
+    docs: list[tuple[str, str, bool]],
+    *,
+    name: str = "",
+    passport_no: str = "",
+    sheet_sources=None,
+) -> dict[str, Any]:
+    """Detect nationality across multiple documents (passports prioritized) with candidate-sheet fallback.
+
+    Args:
+        docs: Sequence of `(label, text, is_passport)` tuples.
+        name: Candidate full name for sheet fallback.
+        passport_no: Candidate passport number for sheet fallback (also extracted from MRZ if empty).
+        sheet_sources: Optional list of `SheetSource` for fallback fetch.
+
+    Returns:
+        {"nationality": str, "candidates": list[str], "source": str, "confidence": str}
+    """
+    scored: list[tuple[int, int, int, str, str, str, list[str]]] = []
+    inferred_pp = (passport_no or "").strip()
+
+    for idx, (label, text, is_passport) in enumerate(docs):
+        if not (text or "").strip():
+            continue
+        if not inferred_pp:
+            try:
+                from .mrz import parse_mrz
+                mz = parse_mrz(text)
+                if mz and mz.get("number"):
+                    inferred_pp = str(mz["number"]).strip()
+            except Exception:
+                pass
+        det = detect_nationality_detailed(text, include_weak=True)
+        if not det["nationality"]:
+            continue
+        src = det["source"] or "text"
+        doc_prio = 0 if is_passport else (1 if "visa" in (label or "").lower() else 2)
+        scored.append((
+            _SOURCE_RANK.get(src, 9),
+            doc_prio,
+            idx,
+            det["nationality"],
+            f"{label} ({src})" if label else src,
+            det["confidence"] or "low",
+            list(det["candidates"]),
+        ))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    candidates: list[str] = []
+    primary = ""
+    primary_source = ""
+    primary_conf = ""
+    for _sr, _dp, _idx, nat, src_label, conf, cands in scored:
+        if not primary:
+            primary = nat
+            primary_source = src_label
+            primary_conf = conf
+        for c in cands:
+            if c and c not in candidates:
+                candidates.append(c)
+
+    if sheet_sources and (not primary):
+        sheet_res = fetch_nationality_from_sheets(sheet_sources, name=name, passport_no=inferred_pp)
+        if sheet_res["nationality"]:
+            primary = sheet_res["nationality"]
+            primary_source = sheet_res["source"]
+            primary_conf = sheet_res["confidence"]
+            for c in sheet_res["candidates"]:
+                if c and c not in candidates:
+                    candidates.append(c)
+
+    return {
+        "nationality": primary,
+        "candidates": candidates,
+        "source": primary_source,
+        "confidence": primary_conf,
+    }
