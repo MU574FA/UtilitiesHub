@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cold Store &amp; WIP Stock Fetcher</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body class="mode-simple">
+
+  <!-- Top Header -->
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-logo">CS</div>
+      <div>
+        <h1>Cold Store &amp; WIP Stock Fetcher</h1>
+        <div class="brand-sub">
+          <span id="storageStatus">Initializing...</span>
+          <span id="dirtyBadge" class="badge badge-warn" style="display:none;">Unsaved Pack Changes</span>
+          <span id="linkedFileBadge" class="badge badge-success" style="display:none;"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <!-- Simple vs Detail View Toggle -->
+      <div class="segmented" title="Switch View Mode (Ctrl+D)">
+        <button id="btnModeSimple" class="active" data-mode="simple">Simple View</button>
+        <button id="btnModeDetail" data-mode="detail">Full Detail View</button>
+      </div>
+
+      <!-- Language Display Mode -->
+      <div class="segmented" title="Table Display Language">
+        <button id="btnLangBi" class="active" data-lang="bilingual">EN + AR</button>
+        <button id="btnLangEn" data-lang="en">EN</button>
+        <button id="btnLangAr" data-lang="ar">AR</button>
+      </div>
+
+      <button id="btnTheme" class="btn btn-sm" title="Toggle Dark/Light Theme">Theme</button>
+      <button id="btnLinkFile" class="btn btn-sm detail-only" title="Auto-save edits to a local JSON file (Chrome/Edge)">Link Save File</button>
+      <button id="btnExportPack" class="btn btn-sm" title="Download Dictionary + Patterns + Learned Rules (.json)">Export Pack</button>
+      <button id="btnImportPack" class="btn btn-sm" title="Import Knowledge Pack (.json)">Import Pack</button>
+      <input type="file" id="inputImportPack" accept=".json" style="display:none;" />
+      <button id="btnHelp" class="btn btn-sm" title="Keyboard Shortcuts (?)">?</button>
+    </div>
+  </header>
+
+  <!-- Navigation Tabs -->
+  <nav class="nav-tabs" aria-label="Primary Tabs">
+    <button class="nav-tab active" data-tab="fetcher">Fetcher &amp; Organizer</button>
+    <button class="nav-tab detail-only" data-tab="dictionary">Dictionary <span id="tabCountDict" class="tab-count">0</span></button>
+    <button class="nav-tab detail-only" data-tab="patterns">Pattern Workbench <span id="tabCountPat" class="tab-count">0</span></button>
+    <button class="nav-tab detail-only" data-tab="learning">Learning Memory <span id="tabCountLearn" class="tab-count">0</span></button>
+    <button class="nav-tab detail-only" data-tab="archive">Batch Archive &amp; Benchmark</button>
+    <button class="nav-tab detail-only" data-tab="diff">Shift Diff</button>
+  </nav>
+
+  <main class="container">
+
+    <!-- ==================== TAB 1: FETCHER & ORGANIZER ==================== -->
+    <section id="tab-fetcher" class="tab-panel active">
+      <div class="split-grid">
+
+        <!-- Left Column: Input & Samples -->
+        <div class="input-col">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">WhatsApp Message Input</h2>
+              <div style="display:flex;gap:6px;">
+                <button id="btnPasteClip" class="btn btn-sm" title="Paste from clipboard">Paste</button>
+                <button id="btnClearInput" class="btn btn-sm">Clear</button>
+              </div>
+            </div>
+
+            <textarea id="msgInput" class="paste-box" placeholder="Paste any WhatsApp cold store / WIP stock message here...&#10;&#10;Supports bilingual reports, Cartoon Box Freeze, Tunnel Accumulation, Slaughterhouse WIP, Cold Rooms (ثلاجة 10/13), Products for Melting, Mandi, Rayan Fresh..."></textarea>
+
+            <div class="toolbar" style="margin-top:10px;margin-bottom:6px;">
+              <button id="btnParse" class="btn btn-primary" style="flex:1;">Parse &amp; Organize (Ctrl+Enter)</button>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;">
+                <input type="checkbox" id="chkAutoParse" checked /> Auto
+              </label>
+            </div>
+
+            <div id="dropZoneSingle" class="drop-zone" style="margin-top:8px;">
+              Drop a WhatsApp <strong>.zip</strong> or <strong>.txt</strong> export here (or click to browse)
+              <input type="file" id="fileSingleInput" accept=".zip,.txt" style="display:none;" />
+            </div>
+
+            <div style="margin-top:10px;">
+              <div style="font-size:11.5px;font-weight:700;color:var(--text-muted);">Quick Samples (Real Archive Formats):</div>
+              <div id="samplePills" class="sample-pills"></div>
+            </div>
+
+            <div class="simple-only" style="margin-top:12px;padding:8px 10px;background:var(--surface-2);border-radius:7px;font-size:12px;color:var(--text-muted);">
+              Tip: Switch to <strong>Full Detail View</strong> (<kbd>Ctrl+D</kbd>) to edit the Dictionary, test Regex Patterns, run Batch Archive Benchmark, or compare Shift Diffs.
+            </div>
+          </div>
+
+          <!-- Saved Report Snapshots (Detail Only) -->
+          <div class="card detail-only">
+            <div class="card-header">
+              <h2 class="card-title">Report History &amp; Snapshots</h2>
+              <button id="btnSaveSnapshot" class="btn btn-sm">Save Current</button>
+            </div>
+            <div id="savedReportsList" style="max-height:190px;overflow-y:auto;font-size:12px;color:var(--text-muted);">No saved snapshots yet.</div>
+          </div>
+        </div>
+
+        <!-- Right Column: Parsed Output & Diagnostics -->
+        <div class="output-col">
+
+          <!-- KPI & Checksum Row -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Report Type</div>
+              <div id="kpiReportType" class="kpi-value" style="font-size:14px;">—</div>
+              <div id="kpiDatesCount" class="kpi-sub">0 dates</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Parsed Total</div>
+              <div id="kpiTotalQty" class="kpi-value">0</div>
+              <div id="kpiItemCount" class="kpi-sub">0 line items</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Checksum Audit</div>
+              <div id="kpiChecksum" class="kpi-value" style="font-size:15px;">No Total Line</div>
+              <div id="kpiChecksumSub" class="kpi-sub">—</div>
+            </div>
+            <div class="kpi-card detail-only">
+              <div class="kpi-label">Accuracy &amp; Flags</div>
+              <div id="kpiAccuracy" class="kpi-value" style="font-size:15px;">—</div>
+              <div id="kpiFlagsSub" class="kpi-sub">0 unparsed · 0 fallback</div>
+            </div>
+          </div>
+
+          <!-- Detail Mode: Breakdown Chips (Category / Date / Room) -->
+          <div class="card detail-only">
+            <div class="card-header" style="margin-bottom:6px;">
+              <h2 class="card-title">Breakdown Summary</h2>
+              <div class="segmented">
+                <button class="btn-breakdown active" data-bd="category">By Category</button>
+                <button class="btn-breakdown" data-bd="date">By Date</button>
+                <button class="btn-breakdown" data-bd="room">By Room</button>
+              </div>
+            </div>
+            <div id="breakdownChips" class="summary-chips"></div>
+          </div>
+
+          <!-- Organized Stock Table -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Organized Stock Items</h2>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                <button id="btnCopyWhatsApp" class="btn btn-sm">Copy Clean WhatsApp</button>
+                <button id="btnExportCsv" class="btn btn-sm">CSV</button>
+                <button id="btnExportXlsx" class="btn btn-sm btn-success">Excel (.xlsx)</button>
+                <button id="btnPrint" class="btn btn-sm no-print">Print</button>
+              </div>
+            </div>
+
+            <div class="toolbar">
+              <input id="filterSearch" class="input grow" placeholder="Filter items (English, Arabic, room, note)..." />
+              <select id="filterCategory" style="width:auto;min-width:150px;"><option value="">All Categories</option></select>
+              <select id="filterDate" style="width:auto;min-width:115px;"><option value="">All Dates</option></select>
+              <select id="filterRoom" style="width:auto;min-width:110px;"><option value="">All Rooms</option></select>
+              <select id="selectGroupBy" style="width:auto;min-width:130px;">
+                <option value="category">Group: Category</option>
+                <option value="date">Group: Date</option>
+                <option value="room">Group: Room</option>
+                <option value="none">No Grouping</option>
+              </select>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap;">
+                <input type="checkbox" id="chkHideZero" /> Hide 0 qty
+              </label>
+            </div>
+
+            <div class="table-wrap" style="max-height:520px;overflow-y:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Date</th>
+                    <th>Room</th>
+                    <th>Category</th>
+                    <th class="col-en">Item (English)</th>
+                    <th class="col-ar">Item (Arabic)</th>
+                    <th>Qty</th>
+                    <th>Unit</th>
+                    <th class="detail-only">Tier / Rule</th>
+                    <th class="detail-only">Conf</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="stockTableBody">
+                  <tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:26px;">Paste a message or click a Quick Sample on the left to fetch &amp; organize stock.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Detail Mode: Line-by-Line Parse Trace & Anomaly Audit -->
+          <div class="card detail-only">
+            <div class="card-header">
+              <h2 class="card-title">Line-by-Line Parse Trace &amp; Anomaly Inspector</h2>
+              <div class="segmented">
+                <button class="trace-filter active" data-tfilter="all">All Lines</button>
+                <button class="trace-filter" data-tfilter="issues">Issues / Low Conf</button>
+                <button class="trace-filter" data-tfilter="unparsed">Unparsed Only</button>
+                <button class="trace-filter" data-tfilter="conflicts">Bilingual Conflicts</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Line</th>
+                    <th>Raw Line</th>
+                    <th>Status / Tier</th>
+                    <th>Matched Rule</th>
+                    <th>Resolved Output</th>
+                    <th>Fix &amp; Teach</th>
+                  </tr>
+                </thead>
+                <tbody id="traceTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: DICTIONARY MANAGER ==================== -->
+    <section id="tab-dictionary" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Bilingual Dictionary &amp; Alternative Words</h2>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button id="btnAddDictEntry" class="btn btn-primary btn-sm">+ Add Item / Term</button>
+            <button id="btnDiscoverUnmapped" class="btn btn-sm">Discover Unmapped from Current Input</button>
+            <button id="btnResetDict" class="btn btn-sm">Reset Defaults</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <input id="dictSearch" class="input grow" placeholder="Search English, Arabic, or aliases (e.g. healing, فرزه, unsanded, dubrey)..." />
+          <select id="dictCategoryFilter" style="width:auto;min-width:170px;"><option value="">All Categories</option></select>
+        </div>
+        <div class="table-wrap" style="max-height:600px;overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Canonical English</th>
+                <th>Canonical Arabic</th>
+                <th>Category</th>
+                <th>Unit</th>
+                <th>English Aliases</th>
+                <th>Arabic Aliases</th>
+                <th>Notes</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="dictTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: PATTERN WORKBENCH ==================== -->
+    <section id="tab-patterns" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Live Regex Pattern Tester</h2>
+            <button id="btnTestAllPatterns" class="btn btn-primary btn-sm">Test Against Lines</button>
+          </div>
+          <div class="form-field" style="margin-bottom:8px;">
+            <label>Test Regex (Optional override — leave blank to test all active rules in priority order)</label>
+            <input id="patTestRegex" class="input mono" placeholder="e.g. ^([A-Za-z\s]+)\s*:\s*(\d+)" />
+          </div>
+          <div class="form-field" style="margin-bottom:8px;">
+            <label>Sample Lines to Test</label>
+            <textarea id="patTestInput" rows="7" class="mono">Wings Degrade : 15 / جناح فرزه
+*10* pallet ( F 13 ) Date 7/12
+*12* Pallet + *5* stand (F 14) Date 17/11
+1300 : 5+10بثلاجة 13=15
+أحشاء.                   3             مندي                     5
+دجاج تسييح ١١ + ٦٠ بثلاجة١٣
+Breast Wings:,1صدور تشفيه بالجناح</textarea>
+          </div>
+          <div id="patTestOutput" class="table-wrap" style="max-height:260px;overflow-y:auto;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Pattern Rules (Priority Order)</h2>
+            <div style="display:flex;gap:6px;">
+              <button id="btnAddPattern" class="btn btn-primary btn-sm">+ Add Rule</button>
+              <button id="btnExportPatterns" class="btn btn-sm">Export Rules JSON</button>
+              <button id="btnImportPatterns" class="btn btn-sm">Import Rules</button>
+              <input type="file" id="inputImportPatterns" accept=".json" style="display:none;" />
+              <button id="btnResetPatterns" class="btn btn-sm">Reset Defaults</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>On</th>
+                  <th>Pri</th>
+                  <th>Name &amp; Regex</th>
+                  <th>Type</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="patternTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: LEARNING MEMORY ==================== -->
+    <section id="tab-learning" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Self-Learning Memory &amp; Edit History</h2>
+          <div style="display:flex;gap:6px;">
+            <span id="learnStatsBadge" class="badge badge-info">0 Overrides · 0 Actions</span>
+            <button id="btnClearOverrides" class="btn btn-sm">Clear All Learned</button>
+          </div>
+        </div>
+        <p style="font-size:12.5px;color:var(--text-muted);margin-top:0;">
+          Every correction you make with <strong>Fix &amp; Teach</strong>, every added dictionary alias, and every custom rule is recorded here and automatically applied to future messages. You can undo any entry at any time.
+        </p>
+        <div class="table-wrap" style="max-height:540px;overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Action</th>
+                <th>Summary</th>
+                <th>Raw Sample Line</th>
+                <th>Undo</th>
+              </tr>
+            </thead>
+            <tbody id="learningTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: BATCH ARCHIVE & BENCHMARK ==================== -->
+    <section id="tab-archive" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">WhatsApp Archive Batch Processor &amp; Accuracy Benchmark</h2>
+          <div style="display:flex;gap:6px;">
+            <button id="btnExportArchiveCsv" class="btn btn-sm" disabled>Export All Items CSV</button>
+          </div>
+        </div>
+
+        <div id="dropZoneArchive" class="drop-zone">
+          Drop your full WhatsApp <strong>.zip</strong> or <strong>.txt</strong> chat export here to parse &amp; benchmark every message offline
+          <input type="file" id="fileArchiveInput" accept=".zip,.txt" style="display:none;" />
+        </div>
+
+        <div id="archiveProgressBox" style="display:none;margin-top:12px;">
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+            <span id="archiveProgressLabel">Parsing...</span>
+            <span id="archiveProgressPct">0%</span>
+          </div>
+          <div class="progress-track"><div id="archiveProgressFill" class="progress-fill"></div></div>
+        </div>
+
+        <div id="archiveStatsGrid" class="kpi-grid" style="margin-top:14px;display:none;">
+          <div class="kpi-card"><div class="kpi-label">Messages Parsed</div><div id="archMsgs" class="kpi-value">0</div><div id="archMsgsSub" class="kpi-sub"></div></div>
+          <div class="kpi-card"><div class="kpi-label">Stock Reports</div><div id="archReports" class="kpi-value">0</div><div id="archReportsSub" class="kpi-sub"></div></div>
+          <div class="kpi-card"><div class="kpi-label">Checksums Verified</div><div id="archChecksums" class="kpi-value">0%</div><div id="archChecksumsSub" class="kpi-sub"></div></div>
+          <div class="kpi-card"><div class="kpi-label">Line Coverage</div><div id="archCoverage" class="kpi-value">0%</div><div id="archCoverageSub" class="kpi-sub"></div></div>
+          <div class="kpi-card"><div class="kpi-label">Total Stock Rows</div><div id="archRows" class="kpi-value">0</div><div id="archRowsSub" class="kpi-sub"></div></div>
+        </div>
+      </div>
+
+      <div id="archiveResultsCard" class="card" style="display:none;">
+        <div class="card-header">
+          <h2 class="card-title">Archive Messages Explorer</h2>
+          <div class="segmented">
+            <button class="arch-filter active" data-af="reports">Stock Reports</button>
+            <button class="arch-filter" data-af="mismatches">Checksum Mismatches</button>
+            <button class="arch-filter" data-af="unparsed">Has Unparsed Lines</button>
+            <button class="arch-filter" data-af="all">All Messages</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <input id="archSearch" class="input grow" placeholder="Filter by sender, date, report type, or text..." />
+        </div>
+        <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Date / Time</th>
+                <th>Sender</th>
+                <th>Report Type</th>
+                <th>Items</th>
+                <th>Parsed Total</th>
+                <th>Reported Total</th>
+                <th>Checksum</th>
+                <th>Unparsed</th>
+                <th>Load</th>
+              </tr>
+            </thead>
+            <tbody id="archiveTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 6: SHIFT DIFF ==================== -->
+    <section id="tab-diff" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Shift Diff — Compare Two Stock Reports</h2>
+          <div style="display:flex;gap:6px;">
+            <button id="btnLoadCurrentToA" class="btn btn-sm">Load Fetcher → Report A</button>
+            <button id="btnLoadCurrentToB" class="btn btn-sm">Load Fetcher → Report B</button>
+            <button id="btnRunDiff" class="btn btn-primary btn-sm">Compare A vs B</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label style="font-size:12px;font-weight:700;color:var(--text-muted);">Report A (Earlier / Baseline)</label>
+            <textarea id="diffInputA" rows="8" class="input" placeholder="Paste baseline report..."></textarea>
+          </div>
+          <div>
+            <label style="font-size:12px;font-weight:700;color:var(--text-muted);">Report B (Later / Current)</label>
+            <textarea id="diffInputB" rows="8" class="input" placeholder="Paste newer report..."></textarea>
+          </div>
+        </div>
+        <div id="diffSummary" class="kpi-grid" style="margin-top:14px;display:none;">
+          <div class="kpi-card"><div class="kpi-label">Report A Total</div><div id="diffTotA" class="kpi-value">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Report B Total</div><div id="diffTotB" class="kpi-value">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Net Change</div><div id="diffNet" class="kpi-value">0</div></div>
+          <div class="kpi-card"><div class="kpi-label">Changed Items</div><div id="diffChangedCount" class="kpi-value">0</div></div>
+        </div>
+        <div id="diffTableWrap" class="table-wrap" style="margin-top:10px;display:none;max-height:420px;overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Item (English)</th>
+                <th>Item (Arabic)</th>
+                <th>Unit</th>
+                <th>Report A</th>
+                <th>Report B</th>
+                <th>Delta (B - A)</th>
+              </tr>
+            </thead>
+            <tbody id="diffTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ==================== MODAL: FIX & TEACH ==================== -->
+  <div id="modalTeach" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <h2 class="card-title">Fix &amp; Teach Parser</h2>
+        <button class="btn btn-sm modal-close" data-modal="modalTeach">Close</button>
+      </div>
+      <div style="background:var(--surface-2);padding:8px 10px;border-radius:7px;margin-bottom:10px;font-size:12px;">
+        <div style="color:var(--text-muted);font-weight:700;">Raw Line:</div>
+        <div id="teachRawLine" class="mono" style="margin-top:2px;word-break:break-word;"></div>
+      </div>
+      <div class="form-grid">
+        <div class="form-field">
+          <label>Map to Existing Dictionary Item</label>
+          <select id="teachDictSelect"><option value="">-- Create / Custom --</option></select>
+        </div>
+        <div class="form-field">
+          <label>Category</label>
+          <input id="teachCategory" class="input" placeholder="e.g. Degrade & Defects" />
+        </div>
+        <div class="form-field">
+          <label>English Name</label>
+          <input id="teachEn" class="input" />
+        </div>
+        <div class="form-field">
+          <label>Arabic Name</label>
+          <input id="teachAr" class="input ar-text" />
+        </div>
+        <div class="form-field">
+          <label>Quantity</label>
+          <input id="teachQty" type="number" step="any" class="input" />
+        </div>
+        <div class="form-field">
+          <label>Unit</label>
+          <select id="teachUnit">
+            <option value="Pallet">Pallet</option>
+            <option value="Box">Box</option>
+            <option value="Carton">Carton</option>
+            <option value="Stand">Stand</option>
+            <option value="Skip">Skip</option>
+            <option value="Trolley">Trolley</option>
+            <option value="Tray">Tray</option>
+            <option value="Bag">Bag</option>
+            <option value="Kg">Kg</option>
+            <option value="Drum">Drum</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>Cold Room</label>
+          <input id="teachRoom" class="input" placeholder="e.g. F13" />
+        </div>
+        <div class="form-field">
+          <label>Production Date</label>
+          <input id="teachDate" class="input" placeholder="e.g. 6/12" />
+        </div>
+      </div>
+      <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;font-size:12.5px;">
+        <label><input type="checkbox" id="teachAddAlias" checked /> Save raw label as permanent alias in Dictionary</label>
+        <label><input type="checkbox" id="teachIgnore" /> Mark this line as non-stock noise / ignore in future</label>
+        <label><input type="checkbox" id="teachMakeRule" /> Also synthesize a reusable Regex Pattern Rule</label>
+      </div>
+      <div id="teachRuleBox" style="display:none;margin-top:8px;">
+        <div class="form-field">
+          <label>Synthesized Regex Pattern (editable)</label>
+          <input id="teachRegex" class="input mono" />
+        </div>
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn modal-close" data-modal="modalTeach">Cancel</button>
+        <button id="btnSaveTeach" class="btn btn-primary">Save Correction &amp; Re-Parse</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: EDIT DICTIONARY ENTRY ==================== -->
+  <div id="modalDict" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <h2 id="modalDictTitle" class="card-title">Edit Dictionary Entry</h2>
+        <button class="btn btn-sm modal-close" data-modal="modalDict">Close</button>
+      </div>
+      <input type="hidden" id="dictEditId" />
+      <div class="form-grid">
+        <div class="form-field"><label>Canonical English *</label><input id="dictEditEn" class="input" /></div>
+        <div class="form-field"><label>Canonical Arabic *</label><input id="dictEditAr" class="input ar-text" /></div>
+        <div class="form-field"><label>Category</label><input id="dictEditCat" class="input" placeholder="e.g. Breast & Fillet" /></div>
+        <div class="form-field"><label>Default Unit</label>
+          <select id="dictEditUnit">
+            <option>Pallet</option><option>Box</option><option>Carton</option><option>Stand</option><option>Skip</option><option>Trolley</option><option>Tray</option><option>Bag</option><option>Kg</option>
+          </select>
+        </div>
+        <div class="form-field"><label>Specificity (1=Generic, 3=Specific)</label><input id="dictEditSpec" type="number" min="1" max="5" value="2" class="input" /></div>
+        <div class="form-field"><label>Notes</label><input id="dictEditNotes" class="input" /></div>
+      </div>
+      <div class="form-field" style="margin-top:10px;">
+        <label>English Aliases (comma-separated)</label>
+        <textarea id="dictEditAliasesEn" rows="2" class="input"></textarea>
+      </div>
+      <div class="form-field" style="margin-top:8px;">
+        <label>Arabic Aliases (comma-separated)</label>
+        <textarea id="dictEditAliasesAr" rows="2" class="input ar-text"></textarea>
+      </div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn modal-close" data-modal="modalDict">Cancel</button>
+        <button id="btnSaveDict" class="btn btn-primary">Save Dictionary Entry</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: EDIT PATTERN RULE ==================== -->
+  <div id="modalPattern" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <h2 id="modalPatternTitle" class="card-title">Edit Pattern Rule</h2>
+        <button class="btn btn-sm modal-close" data-modal="modalPattern">Close</button>
+      </div>
+      <input type="hidden" id="patEditId" />
+      <div class="form-grid">
+        <div class="form-field"><label>Rule Name *</label><input id="patEditName" class="input" /></div>
+        <div class="form-field"><label>Category</label><input id="patEditCat" class="input" value="Custom Rules" /></div>
+        <div class="form-field"><label>Priority (lower runs first)</label><input id="patEditPri" type="number" value="190" class="input" /></div>
+        <div class="form-field"><label>Rule Type</label>
+          <select id="patEditType">
+            <option value="item">item</option>
+            <option value="item_compound">item_compound</option>
+            <option value="item_weight">item_weight</option>
+            <option value="item_weight_expr">item_weight_expr</option>
+            <option value="item_sum">item_sum</option>
+            <option value="date_header">date_header</option>
+            <option value="room_header">room_header</option>
+            <option value="report_header">report_header</option>
+            <option value="total">total</option>
+            <option value="noise">noise</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-field" style="margin-top:8px;">
+        <label>Regex Pattern *</label>
+        <input id="patEditRegex" class="input mono" />
+      </div>
+      <div class="form-grid" style="margin-top:8px;">
+        <div class="form-field"><label>Regex Flags (e.g. i)</label><input id="patEditFlags" class="input mono" value="i" /></div>
+        <div class="form-field"><label>Capture Group Mapping (JSON)</label><input id="patEditGroups" class="input mono" value='{"labelEn":1,"qty":2}' /></div>
+      </div>
+      <div class="form-field" style="margin-top:8px;">
+        <label>Description</label>
+        <input id="patEditDesc" class="input" />
+      </div>
+      <div id="patEditError" style="color:var(--danger);font-size:12px;margin-top:6px;"></div>
+      <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn modal-close" data-modal="modalPattern">Cancel</button>
+        <button id="btnSavePattern" class="btn btn-primary">Save Pattern Rule</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: HELP / SHORTCUTS ==================== -->
+  <div id="modalHelp" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <h2 class="card-title">Keyboard Shortcuts &amp; Quick Guide</h2>
+        <button class="btn btn-sm modal-close" data-modal="modalHelp">Close</button>
+      </div>
+      <ul style="line-height:1.9;padding-left:18px;">
+        <li><kbd>Ctrl + Enter</kbd> — Parse &amp; Organize current WhatsApp message</li>
+        <li><kbd>Ctrl + D</kbd> — Toggle <strong>Simple View</strong> ↔ <strong>Full Detail View</strong></li>
+        <li><kbd>Ctrl + E</kbd> — Export current report to Excel (<code>.xlsx</code>)</li>
+        <li><kbd>?</kbd> — Open this help dialog</li>
+      </ul>
+      <p style="font-size:12.5px;color:var(--text-muted);">
+        All parsing, ZIP extraction, Excel generation, and self-learning run <strong>100% offline in your browser</strong>. Use <strong>Export Pack</strong> anytime to download your customized dictionary, patterns, and learned edits as a portable <code>.json</code> backup.
+      </p>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- Classic Scripts (Works cleanly over file:// without CORS or module restrictions) -->
+  <script charset="UTF-8" defer src="js/seed-dictionary.js"></script>
+  <script charset="UTF-8" defer src="js/seed-patterns.js"></script>
+  <script charset="UTF-8" defer src="js/normalizer.js"></script>
+  <script charset="UTF-8" defer src="js/fuzzy.js"></script>
+  <script charset="UTF-8" defer src="js/learning.js"></script>
+  <script charset="UTF-8" defer src="js/parser.js"></script>
+  <script charset="UTF-8" defer src="js/zip-reader.js"></script>
+  <script charset="UTF-8" defer src="js/exporter.js"></script>
+  <script charset="UTF-8" defer src="js/app.js"></script>
+</body>
+</html>

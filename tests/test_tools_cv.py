@@ -219,6 +219,19 @@ def test_cv_sorter_review_buttons_label_and_phone_zero_strip(app, monkeypatch):
     assert dlg._reg_row.winfo_manager() == "pack"
     assert dlg.open_old_cv_btn.winfo_manager() == "pack"
 
+    # Name-check result and old-CV alert are shown on separate lines (one never hides the other)
+    from utilshub.core.registry import NameCheck
+    from utilshub.tools._cv_review import StoredCvMatch
+
+    dlg._render_reg_status(NameCheck("new", []), [StoredCvMatch(path=old_cv_2, name_score=0.9, similarity=None)])
+    app.root.update()
+    assert "New name" in dlg.reg_lbl.cget("text")
+    assert "Old CV found" in dlg.old_cv_lbl.cget("text")
+    assert dlg.reg_lbl.winfo_manager() == "pack" and dlg.old_cv_lbl.winfo_manager() == "pack"
+    assert dlg.open_old_cv_btn.winfo_manager() == "pack"
+    dlg._refresh(initial=True)
+    app.root.update()
+
     # Filename preview uses "original file name -> new file name"
     lbl_text = dlg.name_lbl.cget("text")
     assert lbl_text == "raw_scan_01.txt -> Jane Roe.txt"
@@ -297,7 +310,8 @@ def test_cv_sorter_similarity_no_names_list_pauses_clean_mode_and_notes(app):
     assert dlg is not None and dlg.winfo_exists()
     assert dlg.open_old_cv_btn.winfo_manager() == "pack"
     assert "100%" in dlg.open_old_cv_btn.cget("text")
-    assert "Old CV found" in dlg.reg_lbl.cget("text")
+    assert "Old CV found" in dlg.old_cv_lbl.cget("text")
+    assert dlg.reg_lbl.cget("text") == ""          # no names list -> no name-check line
     dlg.destroy()
 
 

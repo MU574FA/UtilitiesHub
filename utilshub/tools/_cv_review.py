@@ -284,8 +284,11 @@ class ReviewDialog(tk.Toplevel):
         self._warn_box = ttk.Frame(self.left)
         self._warn_box.pack(fill="x", pady=(8, 0))
         self._reg_row = ttk.Frame(self._warn_box)
-        self.reg_lbl = ttk.Label(self._reg_row, wraplength=310, justify="left")
-        self.reg_lbl.pack(side="left", fill="x", expand=True)
+        # Two independent lines: the names-list check and the stored (old) CV alert, so neither hides the other
+        self._reg_text = ttk.Frame(self._reg_row)
+        self._reg_text.pack(side="left", fill="x", expand=True)
+        self.reg_lbl = ttk.Label(self._reg_text, wraplength=310, justify="left")
+        self.old_cv_lbl = ttk.Label(self._reg_text, wraplength=310, justify="left")
         self.open_old_cv_btn = ttk.Button(
             self._reg_row, text="📄 Open old CV", style="Tiny.TButton", command=self.open_stored_cv,
         )
@@ -515,28 +518,41 @@ class ReviewDialog(tk.Toplevel):
 
     def _render_reg_status(self, chk, stored_hits: list[StoredCvMatch], *, computing: bool = False) -> None:
         p = self.app.theme.p
-        if chk and chk.status in ("exact", "similar"):
+        listed = bool(chk and chk.status in ("exact", "similar"))
+
+        # Line 1: names-list check
+        if listed:
             self.reg_lbl.configure(
                 foreground=p["err"] if chk.status == "exact" else p["warn"],
                 text=("⚠ Already in the list: " if chk.status == "exact" else "⚠ Looks similar to: ")
                 + ", ".join(f"{m.name} ({m.score:.0%})" for m in chk.matches[:3]),
             )
-            self._reg_row.pack(fill="x", before=self.warn_lbl)
-            self.open_old_cv_btn.pack(side="right", padx=(6, 0))
-        elif stored_hits:
+        elif chk and chk.status == "new":
+            self.reg_lbl.configure(foreground=p["ok"], text="✓ New name (not in the list)")
+        else:
+            self.reg_lbl.configure(text="")
+
+        # Line 2: stored (old) CV alert
+        if stored_hits:
             best_hit = stored_hits[0]
             msg = (f"⚠ Old CV found: {best_hit.path.name}" if len(stored_hits) == 1
                    else f"⚠ {len(stored_hits)} old CVs found: {best_hit.path.name}")
-            self.reg_lbl.configure(foreground=p["warn"], text=msg)
-            self._reg_row.pack(fill="x", before=self.warn_lbl)
+            self.old_cv_lbl.configure(foreground=p["warn"], text=msg)
+        else:
+            self.old_cv_lbl.configure(text="")
+
+        for lbl in (self.reg_lbl, self.old_cv_lbl):
+            lbl.pack_forget()
+            if lbl.cget("text"):
+                lbl.pack(anchor="w", fill="x")
+
+        if listed or stored_hits:
             self.open_old_cv_btn.pack(side="right", padx=(6, 0))
-        elif chk and chk.status == "new":
-            self.reg_lbl.configure(foreground=p["ok"], text="✓ New name (not in the list)")
+        else:
             self.open_old_cv_btn.pack_forget()
+        if self.reg_lbl.cget("text") or self.old_cv_lbl.cget("text"):
             self._reg_row.pack(fill="x", before=self.warn_lbl)
         else:
-            self.reg_lbl.configure(text="")
-            self.open_old_cv_btn.pack_forget()
             self._reg_row.pack_forget()
         self._update_old_cv_button(computing=computing)
 
