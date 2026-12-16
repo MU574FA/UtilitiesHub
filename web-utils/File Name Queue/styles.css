@@ -1,0 +1,226 @@
+:root {
+  --bg: #f3f5f5;
+  --card: #ffffff;
+  --soft: #f7f9f9;
+  --ink: #1b2626;
+  --mute: #647474;
+  --line: #d6dfdf;
+  --acc: #0f766e;
+  --acc-ink: #ffffff;
+  --ok-bg: #d5f0dd;
+  --ok-ink: #14532d;
+  --err: #b42318;
+}
+
+:root[data-theme="dark"] {
+  --bg: #111817;
+  --card: #192423;
+  --soft: #202e2d;
+  --ink: #e6efee;
+  --mute: #92a5a3;
+  --line: #2c3d3b;
+  --acc: #2dd4bf;
+  --acc-ink: #04211e;
+  --ok-bg: #173a25;
+  --ok-ink: #8be0a8;
+  --err: #ff8a7a;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+}
+
+.hidden { display: none !important; }
+
+.wrap {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 20px 16px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.top h1 { margin: 0; font-size: 19px; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+details.card summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13.5px;
+  user-select: none;
+}
+
+.sheet-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.dropzone {
+  border: 2px dashed var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  padding: 20px 14px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.dropzone.over { border-color: var(--acc); }
+
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--mute);
+}
+
+input[type="text"],
+input[type="number"],
+textarea {
+  flex: 1;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 9px;
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+input:focus, textarea:focus { border-color: var(--acc); }
+.num-input { flex: 0 0 70px !important; }
+
+.btn {
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink);
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.btn:hover { border-color: var(--acc); }
+.btn-primary { background: var(--acc); border-color: var(--acc); color: var(--acc-ink); }
+.btn-ghost { background: transparent; border-color: transparent; }
+.danger { color: var(--err); }
+
+.list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.counter { font-weight: 600; font-size: 13.5px; color: var(--mute); }
+
+.name-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.name-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.name-list li:last-child { border-bottom: none; }
+.name-list li.done { opacity: 0.55; }
+.name-list li.done .name-text { text-decoration: line-through; }
+
+.name-list li.empty {
+  justify-content: center;
+  color: var(--mute);
+  padding: 24px;
+}
+
+.name-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.name-text {
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+  word-break: break-word;
+}
+
+.name-text:hover { color: var(--acc); }
+
+.orig-text {
+  font-size: 11.5px;
+  color: var(--mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  white-space: nowrap;
+}
+
+.row-badge.miss {
+  background: var(--soft);
+  color: var(--mute);
+  border: 1px solid var(--line);
+}
+
+.toast {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  background: var(--ink);
+  color: var(--card);
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+}

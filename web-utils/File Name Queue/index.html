@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>File Name Queue</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <h1>File Name Queue</h1>
+      <button id="btn-theme" class="btn btn-ghost">Dark</button>
+    </header>
+
+    <!-- 1. Drop / Pick Files -->
+    <section class="card">
+      <div id="dropzone" class="dropzone">
+        <strong>Drop files or a folder here</strong>
+        <div class="row">
+          <label class="btn btn-primary">
+            Pick Files
+            <input id="input-files" type="file" multiple hidden>
+          </label>
+          <label class="btn">
+            Pick Folder
+            <input id="input-folder" type="file" webkitdirectory multiple hidden>
+          </label>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <label for="remove-words">Strip words:</label>
+        <input id="remove-words" type="text" value="package, pkg, pack, final, copy" placeholder="e.g. package, pkg">
+      </div>
+    </section>
+
+    <!-- 2. Optional: Paste Excel Column -->
+    <details class="card">
+      <summary>Optional: Paste Excel "Name" column to show row numbers</summary>
+      <div class="sheet-box">
+        <textarea id="sheet-input" rows="4" placeholder="Copy the Name column from Excel Online and paste here..."></textarea>
+        <div class="field-row">
+          <label for="start-row">First pasted row is Excel row #</label>
+          <input id="start-row" type="number" min="1" value="2" class="num-input">
+          <button id="btn-clear-sheet" class="btn btn-ghost">Clear</button>
+        </div>
+      </div>
+    </details>
+
+    <!-- 3. Extracted Names List -->
+    <section class="card">
+      <div class="list-head">
+        <span id="counter" class="counter">0 names</span>
+        <div class="row">
+          <button id="btn-copy-all" class="btn">Copy All</button>
+          <button id="btn-clear" class="btn btn-ghost danger">Clear</button>
+        </div>
+      </div>
+
+      <ul id="name-list" class="name-list">
+        <li class="empty">Drop files above to extract clean names.</li>
+      </ul>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
