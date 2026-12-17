@@ -39,6 +39,19 @@ _cache: dict[tuple, tuple[tuple[int, int], Table]] = {}
 _PLACEHOLDER_COL_RE = re.compile(r"^Column\s+\d+$", re.I)
 _AR_TO_EN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
+_KNOWN_HEADER_RE = re.compile(
+    r"\b(?:full\s*name|name|arabic|job|title|position|role|profession|trade|phone|mobile|whatsapp|tel|contact|"
+    r"e-?mail|passport|badge|id|dob|birth|date|status|interview(?:er)?|offer|salary|payment|payement|"
+    r"visa|ticket|joining|national(?:ity)?|country|notes?|comments?|documents?|cv|agency|ref|group|dept|"
+    r"department|company|project|airport|permit|evaluation)\b"
+    r"|الاسم|الإسم|اسم|الهاتف|جوال|موبايل|واتساب|البريد|الجواز|الباج|الوظيفة|المهنة|الجنسية|الحالة|تاريخ|ملاحظات",
+    re.I,
+)
+_DATA_LIKE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}|^\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}|@|https?://|\d{6,}",
+    re.I,
+)
+
 _PASSPORT_HDR = re.compile(r"passport\s*(?:no|num|number|#)?|pp\s*no|رقم\s*الجواز|جواز", re.I)
 _DOB_HDR = re.compile(r"\bdob\b|date\s*of\s*birth|birth\s*date|birthday|تاريخ\s*الميلاد|الميلاد", re.I)
 _PHONE_HDR = re.compile(r"phone|mobile|whatsapp|whats\s*app|tel|cell|contact|هاتف|موبايل|جوال|واتساب", re.I)
@@ -568,9 +581,96 @@ def _display_name_col(table: Table, search_cols: list[int]) -> int:
     return search_cols[0]
 
 
-def _load_tab_table(book: Book, path: str, tab: str, header_row: int, *, multi_tab: bool) -> Table:
-    table = _table(path, tab, header_row)
-    if multi_tab and header_row > 1:
+def _row_header_stats(row: Sequence[Any], wanted_low: set[str]) -> tuple[int, int, int, int]:
+    """Return `(non_empty, wanted_hits, known_hdr_hits, data_like_hits)` for a raw sheet row."""
+    non_empty = 0
+    wanted_hits = 0
+    known_hits = 0
+    data_hits = 0
+    for cell in row:
+        val = cell_text(cell).strip()
+        if not val:
+            continue
+        non_empty += 1
+        if wanted_low and val.casefold() in wanted_low:
+            wanted_hits += 1
+        if len(val) > 60 or _DATA_LIKE_RE.search(val):
+            data_hits += 1
+        elif len(val) <= 45 and _KNOWN_HEADER_RE.search(val):
+            known_hits += 1
+    return non_empty, wanted_hits, known_hits, data_hits
+
+
+def detect_effective_header_row(
+    book: Book,
+    tab: str,
+    header_row: int,
+    *,
+    wanted_columns: Sequence[str] = (),
+    multi_tab: bool = False,
+) -> int:
+    """Resolve the effective 1-based header row for `tab`.
+
+    Handles two common multi-tab Excel layouts automatically:
+    1. A sparse merged section banner on `header_row` (e.g. "Candidate Information | Interview | Offer")
+       with the actual column headings on `header_row + 1`.
+    2. A workbook configured with `header_row > 1` where one tab starts its real column headings on row 1.
+    """
+    hdr = max(1, int(header_row or 1))
+    aoa = book.sheets.get(tab, [])
+    if not aoa:
+        return hdr
+    wanted_low = {c.strip().casefold() for c in wanted_columns if c and c.strip()}
+    idx = hdr - 1
+
+    # 1. Forward promotion: sparse section banner on `hdr`, real column headers on `hdr + 1`
+    if idx + 2 < len(aoa):
+        n0, w0, k0, _d0 = _row_header_stats(aoa[idx], wanted_low)
+        n1, w1, k1, d1 = _row_header_stats(aoa[idx + 1], wanted_low)
+        r1_header_like = n1 >= 2 and (d1 == 0 or (d1 / n1) < 0.20)
+        if r1_header_like:
+            if n1 >= max(3, n0 * 2) and (w1 > w0 or k1 > k0 or (k1 >= 2 and k0 == 0)):
+                return hdr + 1
+            if wanted_low and w0 == 0 and w1 >= 1 and n1 >= n0:
+                return hdr + 1
+
+    # 2. Backward fallback: multi-tab sheet configured with `header_row > 1` where this tab's headers are on row 1
+    if multi_tab and hdr > 1 and len(aoa) >= 2:
+        r_cfg = aoa[idx] if idx < len(aoa) else []
+        n_cfg, w_cfg, k_cfg, d_cfg = _row_header_stats(r_cfg, wanted_low)
+        n_first, w_first, k_first, d_first = _row_header_stats(aoa[0], wanted_low)
+        first_header_like = n_first >= 2 and (d_first == 0 or (d_first / n_first) < 0.20)
+        if first_header_like:
+            if idx >= len(aoa) - 1 or n_cfg == 0:
+                return 1
+            if (
+                (w_first > w_cfg and w_cfg == 0)
+                or (d_cfg >= 1 and k_cfg == 0 and k_first >= 2)
+                or (k_cfg == 0 and k_first >= 2 and n_first >= n_cfg)
+            ):
+                return 1
+
+    return hdr
+
+
+def _load_tab_table(
+    book: Book,
+    path: str,
+    tab: str,
+    header_row: int,
+    *,
+    multi_tab: bool,
+    wanted_columns: Sequence[str] = (),
+) -> Table:
+    eff_hdr = detect_effective_header_row(
+        book,
+        tab,
+        header_row,
+        wanted_columns=wanted_columns,
+        multi_tab=multi_tab,
+    )
+    table = _table(path, tab, eff_hdr)
+    if multi_tab and eff_hdr > 1:
         if not table.rows or (table.headers and all(_PLACEHOLDER_COL_RE.match(h) for h in table.headers[:10])):
             t1 = _table(path, tab, 1)
             if t1.rows:
@@ -610,12 +710,13 @@ def find_candidate(
         raise SheetError("The sheet is empty.")
     tabs = _resolve_sheets(book, sheet, all_sheets=all_sheets, strict=True)
     multi_tab = len(tabs) > 1 or all_sheets
-    multi_col = len(parse_multi_values(name_column)) > 1
+    wanted_cols = parse_multi_values(name_column)
+    multi_col = len(wanted_cols) > 1
     strict_cols = not (multi_tab or multi_col)
 
     hits: list[Hit] = []
     for tab in tabs:
-        table = _load_tab_table(book, path, tab, header_row, multi_tab=multi_tab)
+        table = _load_tab_table(book, path, tab, header_row, multi_tab=multi_tab, wanted_columns=wanted_cols)
         if not table.headers:
             if multi_tab:
                 continue
@@ -693,12 +794,13 @@ def match_candidate(
         raise SheetError("The sheet is empty.")
     tabs = _resolve_sheets(book, sheet, all_sheets=all_sheets, strict=True)
     multi_tab = len(tabs) > 1 or all_sheets
-    multi_col = len(parse_multi_values(name_column)) > 1
+    wanted_cols = parse_multi_values(name_column)
+    multi_col = len(wanted_cols) > 1
     strict_cols = not (multi_tab or multi_col)
 
     hits: list[Hit] = []
     for tab in tabs:
-        table = _load_tab_table(book, path, tab, header_row, multi_tab=multi_tab)
+        table = _load_tab_table(book, path, tab, header_row, multi_tab=multi_tab, wanted_columns=wanted_cols)
         if not table.headers:
             if multi_tab:
                 continue

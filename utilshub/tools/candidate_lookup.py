@@ -345,6 +345,15 @@ class CandidateLookup(Tool):
         actions.pack(fill="x", pady=(6, 0))
         ttk.Button(actions, text="Copy selected", style="Tiny.TButton", command=lambda: self._copy_info(False)).pack(side="left")
         ttk.Button(actions, text="Copy all", style="Tiny.TButton", command=lambda: self._copy_info(True)).pack(side="left", padx=(4, 0))
+        self.show_empty_cols_var = tk.BooleanVar(value=False)
+        empty_chk = ttk.Checkbutton(
+            actions,
+            text="Show empty columns",
+            variable=self.show_empty_cols_var,
+            command=self._refresh_info_rows,
+        )
+        empty_chk.pack(side="left", padx=(10, 0))
+        Tooltip(empty_chk, "Include columns from this sheet row that currently have empty cells")
         self.open_sheet_btn = ttk.Button(actions, text="📋 Open Sheet", style="Tiny.TButton", command=self._open_sheet)
         self.open_sheet_btn.pack(side="right")
 
@@ -618,6 +627,18 @@ class CandidateLookup(Tool):
 
         self.app.jobs.submit(work, title=f"Files: {rec.candidate_name}", tool=self.id, on_done=done)
 
+    def _refresh_info_rows(self) -> None:
+        if not self.built:
+            return
+        self.info_tree.delete(*self.info_tree.get_children())
+        rec = self._selected_record
+        if rec is None:
+            return
+        show_empty = bool(getattr(self, "show_empty_cols_var", None) and self.show_empty_cols_var.get())
+        rows = rec.all_fields if (show_empty and rec.all_fields) else rec.fields
+        for k, v in rows:
+            self.info_tree.insert("", "end", values=(k, v if v else "—"))
+
     def _populate_info(self, rec: CP.SheetRecord | None, profile: CP.CandidateProfile) -> None:
         self.info_tree.delete(*self.info_tree.get_children())
         if rec is None:
@@ -636,12 +657,13 @@ class CandidateLookup(Tool):
                 or (Path(profile.sources.sheet.path).name if profile.sources.sheet.path else "Sheet")
             )
             col_part = f" [{rec.matched_column}]" if rec.matched_column else ""
+            total_cols = len(rec.all_fields) or len(rec.fields)
+            cols_note = f"  •  {len(rec.fields)}/{total_cols} cols" if total_cols else ""
             self.info_meta_var.set(
-                f"Fetched from: {sheet_name}  •  Sheet: {rec.tab}  •  Row {rec.row}  •  Match {rec.percent}% ({rec.matched_by}{col_part})"
+                f"Fetched from: {sheet_name}  •  Sheet: {rec.tab}  •  Row {rec.row}  •  Match {rec.percent}% ({rec.matched_by}{col_part}){cols_note}"
             )
             Tooltip(self.info_meta_lbl, rec.source_path or sheet_name)
-            for k, v in rec.fields:
-                self.info_tree.insert("", "end", values=(k, v))
+            self._refresh_info_rows()
             phone = rec.summary_map.get("phone", "")
             self.wa_btn.configure(state="normal" if phone else "disabled")
 

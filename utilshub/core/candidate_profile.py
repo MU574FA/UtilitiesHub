@@ -97,6 +97,7 @@ class SheetRecord:
     source_path: str = ""
     source_label: str = ""
     matched_column: str = ""
+    all_fields: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def percent(self) -> int:
@@ -166,20 +167,24 @@ class CandidateProfile:
 # --------------------------------------------------------------------------- sheet loading & search
 def _active_column_indices(table: Table) -> list[int]:
     """Return column indices with real headings or non-empty data (avoids 16k empty Excel columns)."""
-    active: list[int] = []
+    active_set: set[int] = set()
     last_named = -1
     for i, h in enumerate(table.headers):
         if not _PLACEHOLDER_COL_RE.match(h.strip()):
             last_named = i
-            active.append(i)
-    if active:
-        return active
-    # Fallback when sheet has no named headers at all: scan first 50 columns for data
-    upper = min(len(table.headers), max(last_named + 1, 50))
+            active_set.add(i)
+    # Also include unnamed columns within the active table width that actually hold data
+    # (e.g. a blank header cell above an Email column in a wide Excel sheet).
+    upper = min(len(table.headers), max(last_named + 5, 50))
+    sample_rows = table.rows[:500]
     for i in range(upper):
-        if any(i < len(r) and cell_text(r[i]).strip() for r in table.rows[:50]):
-            active.append(i)
-    return active or list(range(min(len(table.headers), 30)))
+        if i in active_set:
+            continue
+        if any(i < len(r) and cell_text(r[i]).strip() for r in sample_rows):
+            active_set.add(i)
+    if active_set:
+        return sorted(active_set)
+    return list(range(min(len(table.headers), 30)))
 
 
 def _cached_table(path: str, sheet: str, header_row: int) -> tuple[Table, list[int]]:
@@ -344,21 +349,30 @@ def _score_sheet_row(
                     best_score, matched_by, matched_col = s_badge, "badge_no", headers[ci]
 
     q_lower = q_info["q_lower"]
-    if best_score < 0.98 and q_info["q_is_email"] and cols["email_cols"]:
-        for ci in cols["email_cols"]:
+    if best_score < 0.98 and q_info["q_is_email"]:
+        email_scan = cols["email_cols"] + [i for i in cols["active_cols"] if i not in cols["email_cols"]]
+        for ci in email_scan:
             if ci < len(row):
                 ev = cell_text(row[ci]).strip().casefold()
+                if not ev or "@" not in ev:
+                    continue
                 if ev == q_lower:
                     return 0.99, "email", headers[ci]
                 if q_lower in ev and 0.90 > best_score:
                     best_score, matched_by, matched_col = 0.90, "email", headers[ci]
 
-    if best_score < 0.96 and len(q_digits) >= 6 and cols["phone_cols"]:
-        for ci in cols["phone_cols"]:
+    if best_score < 0.96 and len(q_digits) >= 6:
+        phone_scan = cols["phone_cols"] + [i for i in cols["active_cols"] if i not in cols["phone_cols"]]
+        for ci in phone_scan:
             if ci < len(row):
                 s_phone = _phone_score(q_digits, cell_text(row[ci]))
                 if s_phone > best_score:
                     best_score, matched_by, matched_col = s_phone, "phone", headers[ci]
+
+    if best_score < 1.0 and len(q_pp) >= 5 and re.search(r"[A-Za-z]\d|\d[A-Za-z]", q_info["q_clean"]):
+        for ci in cols["active_cols"]:
+            if ci not in cols["pp_cols"] and ci < len(row) and norm_passport(cell_text(row[ci])) == q_pp:
+                return 1.0, "passport", headers[ci]
 
     name_col = cols["name_col"]
     q_clean = q_info["q_clean"]
@@ -419,11 +433,11 @@ def _search_table(
         cand_name = cell_text(row[name_col]).strip() if name_col < len(row) else ""
         best_score, matched_by, matched_col = _score_sheet_row(row, table.headers, cols, q_info)
         if best_score >= threshold:
-            fields = [
-                (table.headers[i], cell_text(row[i]).strip())
+            all_fields = [
+                (table.headers[i], cell_text(row[i]).strip() if i < len(row) else "")
                 for i in cols["active_cols"]
-                if i < len(row) and cell_text(row[i]).strip()
             ]
+            fields = [(h, v) for h, v in all_fields if v]
             summary = _extract_summary_map(fields, cand_name)
             hits.append(SheetRecord(
                 score=best_score,
@@ -436,6 +450,7 @@ def _search_table(
                 source_path=source_path,
                 source_label=source_label,
                 matched_column=matched_col,
+                all_fields=all_fields,
             ))
 
     hits.sort(key=lambda r: (-r.score, r.row))
@@ -491,8 +506,15 @@ def search_sheet(
     all_hits: list[SheetRecord] = []
     for tab_name in tabs_to_search:
         try:
-            table, active_cols = _cached_table(cfg.path, tab_name, cfg.header_row)
-            if multi_tab and cfg.header_row > 1 and (
+            eff_hdr = CL.detect_effective_header_row(
+                book,
+                tab_name,
+                cfg.header_row,
+                wanted_columns=wanted_cols,
+                multi_tab=multi_tab,
+            )
+            table, active_cols = _cached_table(cfg.path, tab_name, eff_hdr)
+            if multi_tab and eff_hdr > 1 and (
                 not table.rows
                 or (table.headers and all(_PLACEHOLDER_COL_RE.match(h) for h in table.headers[:10]))
             ):

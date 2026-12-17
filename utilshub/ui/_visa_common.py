@@ -206,11 +206,18 @@ def _build_candidate_popup_actions(
     settings_tool_id: str,
     on_apply: Callable[[Hit], None] | None,
 ) -> None:
-    def copy_row() -> None:
+    def copy_row(_event=None) -> str:
         sel = tree.selection()
-        rows = [tree.item(s, "values") for s in sel] or [tree.item(c, "values") for c in tree.get_children()]
+        if sel:
+            text = "\n".join(str(tree.item(s, "values")[1]) for s in sel)
+        else:
+            rows = [tree.item(c, "values") for c in tree.get_children()]
+            text = "\n".join(f"{k}: {v}" for k, v in rows)
         top.clipboard_clear()
-        top.clipboard_append("\n".join(f"{k}: {v}" for k, v in rows))
+        top.clipboard_append(text)
+        return "break"
+
+    tree.bind("<Control-c>", copy_row)
 
     def open_source_file() -> None:
         h = hits[current[0]]

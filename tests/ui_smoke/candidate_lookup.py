@@ -94,9 +94,9 @@ Image.new("RGB", (200, 120), "white").save(badges_dir / "فيروز خان-Firoz
 wb = openpyxl.Workbook()
 ws = wb.active
 ws.title = "Candidates"
-ws.append(["Full Name", "Job Title", "Phone", "Badge ID", "Passport No"])
-ws.append(["Firoj Khan", "General Worker", "9647701234567", "64847", "P1234567"])
-ws.append(["Firoz Khan", "Cleaner", "9647707654321", "64899", "P7654321"])
+ws.append(["Full Name", "Job Title", "Phone", "Badge ID", "Passport No", "Notes"])
+ws.append(["Firoj Khan", "General Worker", "9647701234567", "64847", "P1234567", ""])
+ws.append(["Firoz Khan", "Cleaner", "9647707654321", "64899", "P7654321", "Ready"])
 sheet_path = tmp / "collab.xlsx"
 wb.save(sheet_path)
 
@@ -147,6 +147,13 @@ check(
     (tool.cand_tree.item("cand_0", "values"), tool.info_meta_var.get()),
 )
 check("Info tree populated", len(tool.info_tree.get_children()) >= 4)
+filled_count = len(tool.info_tree.get_children())
+tool.show_empty_cols_var.set(True)
+tool._refresh_info_rows()
+all_count = len(tool.info_tree.get_children())
+check("Show empty columns reveals blank sheet columns", all_count > filled_count, (filled_count, all_count))
+tool.show_empty_cols_var.set(False)
+tool._refresh_info_rows()
 check("CV tree matched only CVs (not Documents/Badges)", len(tool.file_trees["cv"].get_children()) >= 1)
 cv_names = [tool.file_trees["cv"].item(i, "values")[1] for i in tool.file_trees["cv"].get_children()]
 check("CV tree excludes package & badge files", all("package" not in n and "64847" not in n for n in cv_names), cv_names)

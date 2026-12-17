@@ -156,6 +156,82 @@ def test_search_sheet_matches_all_identifiers_and_wide_columns(tmp_path):
     assert h_tab2 and h_tab2[0].tab == "ArchiveTab" and h_tab2[0].candidate_name == "Elijah N Nai"
 
 
+def test_mixed_banner_headers_unnamed_data_cols_and_all_fields(tmp_path):
+    """Tabs with a sparse section banner on row 1 + real headers on row 2 work alongside row-1-header tabs."""
+    wb = openpyxl.Workbook()
+
+    # Tab 1: sparse section banner on row 1, real headers on row 2, plus an unnamed email column (col 4)
+    ws1 = wb.active
+    ws1.title = "Raw Data"
+    ws1.append(["Candidate Information", None, None, None, None, "Interview"])
+    ws1.append(["Full Name", "Job Title", "Phone", None, "Date Received", "Ready", "Interviewer", "Notes"])
+    ws1.append(["Kamadi Barugahare", "General Worker", "+966537868946", "kamadi@example.com", "2026-10-04", "Yes", "Ali Fareed", None])
+
+    # Tab 2: section banner on row 1, row number col 0 + Full Name col 1 on row 2
+    ws2 = wb.create_sheet("NO ANSWER")
+    ws2.append(["Candidate Information", None, None, "Interview"])
+    ws2.append(["N.", "Full Name", "Job Title", "Status", "Comment 1"])
+    ws2.append([1, "MD Selim Reza", "Butcher", "On Hold", "wrong number"])
+
+    # Tab 3: normal row-1 headers (no banner)
+    ws3 = wb.create_sheet("Mr. Kash")
+    ws3.append(["Name", "Position", "Interview date", "Notes"])
+    ws3.append(["Suraj Upadhyay", "SAP Supervisor", "2026-12-06", "Waiting Interview"])
+    ws3.append(["Second Person", "Technician", "2026-12-07", "Accepted"])
+
+    xlsx = tmp_path / "collab_mixed.xlsx"
+    wb.save(xlsx)
+
+    # Configured with default header_row=1 and all_sheets=True (like docpacker.info_sources)
+    cfg_r1 = CP.SheetConfig(str(xlsx), "", "", 1, "Test", False, True, columns=["Full Name", "Name"], all_sheets=True)
+
+    # Raw Data: all populated columns including unnamed email column, plus all_fields including empty Notes
+    hits_kamadi = CP.search_sheet(cfg_r1, "Kamadi Barugahare")
+    assert len(hits_kamadi) == 1
+    rec = hits_kamadi[0]
+    assert rec.tab == "Raw Data"
+    assert rec.matched_column == "Full Name"
+    fdict = dict(rec.fields)
+    assert fdict["Job Title"] == "General Worker"
+    assert fdict["Phone"] == "+966537868946"
+    assert fdict["Column 4"] == "kamadi@example.com"
+    assert fdict["Interviewer"] == "Ali Fareed"
+    assert "Notes" not in fdict
+    assert dict(rec.all_fields)["Notes"] == ""
+    assert len(rec.all_fields) == 8
+
+    # Email lookup works even when the email column header cell is blank
+    hits_email = CP.search_sheet(cfg_r1, "kamadi@example.com")
+    assert len(hits_email) == 1 and hits_email[0].candidate_name == "Kamadi Barugahare"
+    assert hits_email[0].matched_by == "email"
+
+    # Phone lookup works on banner-header tab
+    hits_phone = CP.search_sheet(cfg_r1, "966537868946")
+    assert len(hits_phone) == 1 and hits_phone[0].candidate_name == "Kamadi Barugahare"
+    assert hits_phone[0].matched_by == "phone"
+
+    # NO ANSWER: Full Name is in column 1 (after N.) and is found with all columns
+    hits_selim = CP.search_sheet(cfg_r1, "MD Selim Reza")
+    assert len(hits_selim) == 1 and hits_selim[0].tab == "NO ANSWER"
+    assert dict(hits_selim[0].fields)["Comment 1"] == "wrong number"
+
+    # Mr. Kash: stays on row 1 headers
+    hits_suraj = CP.search_sheet(cfg_r1, "Suraj Upadhyay")
+    assert len(hits_suraj) == 1 and hits_suraj[0].tab == "Mr. Kash"
+    assert dict(hits_suraj[0].fields)["Position"] == "SAP Supervisor"
+
+    # Also verify header_row=2 falls back to row 1 on Mr. Kash when searching all tabs
+    cfg_r2 = CP.SheetConfig(str(xlsx), "", "", 2, "Test", False, True, columns=["Full Name", "Name"], all_sheets=True)
+    hits_suraj_r2 = CP.search_sheet(cfg_r2, "Suraj Upadhyay")
+    assert len(hits_suraj_r2) == 1 and hits_suraj_r2[0].tab == "Mr. Kash"
+    assert dict(hits_suraj_r2[0].fields)["Position"] == "SAP Supervisor"
+
+    # Core find_candidate also detects banner headers
+    cl_hits = CL.find_candidate(str(xlsx), "MD Selim Reza", sheet="*", name_column=["Full Name", "Name"])
+    assert len(cl_hits) == 1 and cl_hits[0].sheet == "NO ANSWER"
+    assert dict(cl_hits[0].fields)["Comment 1"] == "wrong number"
+
+
 def test_file_discovery_exclusions_badges_packages_visa_and_export(tmp_path):
     s = _make_settings(tmp_path)
     archive = tmp_path / "CVs Archive"
@@ -486,3 +562,58 @@ def test_ui_smoke_candidate_lookup():
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "checks passed" in proc.stdout
+
+
+def test_docpacker_candidate_info_popup_copy_selected_value_only(tmp_path):
+    import tkinter as tk
+    from tkinter import ttk
+    from utilshub.ui.visa_dialogs import show_candidate_info_popup
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Candidates"
+    ws.append(["Full Name", "Phone", "Job Title"])
+    ws.append(["Kamadi Barugahare", "+966537868946", "General Worker"])
+    xlsx = tmp_path / "people.xlsx"
+    wb.save(xlsx)
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        top = show_candidate_info_popup(
+            root,
+            app=None,
+            name="Kamadi Barugahare",
+            path=str(xlsx),
+            settings_tool_id="docpacker",
+        )
+        assert top is not None
+        top.update_idletasks()
+
+        def _walk(widget):
+            for ch in widget.winfo_children():
+                yield ch
+                yield from _walk(ch)
+
+        tree = next(w for w in _walk(top) if isinstance(w, ttk.Treeview))
+        copy_btn = next(
+            w for w in _walk(top)
+            if isinstance(w, ttk.Button) and str(w.cget("text")) == "Copy"
+        )
+
+        # Selecting the Phone row copies only the cell value (no "Phone: " prefix)
+        phone_iid = next(iid for iid in tree.get_children() if tree.item(iid, "values")[0] == "Phone")
+        tree.selection_set(phone_iid)
+        copy_btn.invoke()
+        assert top.clipboard_get() == "+966537868946"
+
+        # With nothing selected, Copy copies the full Field: Value summary
+        tree.selection_remove(tree.selection())
+        copy_btn.invoke()
+        full_clip = top.clipboard_get()
+        assert "Full Name: Kamadi Barugahare" in full_clip
+        assert "Phone: +966537868946" in full_clip
+
+        top.destroy()
+    finally:
+        root.destroy()
